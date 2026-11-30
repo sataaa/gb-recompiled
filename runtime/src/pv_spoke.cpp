@@ -5,6 +5,9 @@
  * never blocks a writer on another thread), page-file-backed frame mapping and
  * a frame-ready event, all created by the host before it spawns us.
  */
+#if defined(_WIN32) && !defined(_WIN32_WINNT)
+#define _WIN32_WINNT 0x0A00 /* Windows 10: CancelIoEx, GetTickCount64; before any header */
+#endif
 #include "pv_spoke.h"
 
 #include "gbrt.h"
