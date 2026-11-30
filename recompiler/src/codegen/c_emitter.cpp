@@ -3384,6 +3384,10 @@ GeneratedOutput generate_output(const ir::Program& program,
     main_ss << "#include <SDL.h>\n";
     main_ss << "#include \"platform_sdl.h\"\n";
     main_ss << "#endif\n";
+    main_ss << "#ifdef GBRT_PV_SPOKE\n";
+    main_ss << "#include \"pv_spoke.h\"\n";
+    main_ss << "#include \"pvproto.h\"\n";
+    main_ss << "#endif\n";
     main_ss << "#include <stdio.h>\n";
     main_ss << "#include <stdlib.h>\n";
     main_ss << "#include <string.h>\n";
@@ -3564,11 +3568,34 @@ GeneratedOutput generate_output(const ir::Program& program,
     main_ss << "    int smooth_lcd_transitions_override = -1;\n";
     main_ss << "    bool benchmark_mode = false;\n";
     main_ss << "    const char* model_override = \"auto\";\n";
+    main_ss << "    const char* pv_instance = NULL; /* --pv-instance: Poke Vault host instance id */\n";
+    main_ss << "    const char* rom_path = NULL;    /* --rom: ROM file to verify and load (nothing is extracted) */\n";
+    main_ss << "    const char* save_path = NULL;   /* --save: battery RAM file (RTC uses the same path) */\n";
     main_ss << "    for (int i = 1; i < argc; i++) {\n";
     main_ss << "        if (strcmp(argv[i], \"--log-file\") == 0 && i + 1 < argc) {\n";
     main_ss << "            log_file = argv[++i];\n";
+    main_ss << "        } else if (strcmp(argv[i], \"--pv-instance\") == 0 && i + 1 < argc) {\n";
+    main_ss << "            pv_instance = argv[++i];\n";
+    main_ss << "        } else if (strcmp(argv[i], \"--rom\") == 0 && i + 1 < argc) {\n";
+    main_ss << "            rom_path = argv[++i];\n";
+    main_ss << "        } else if (strcmp(argv[i], \"--save\") == 0 && i + 1 < argc) {\n";
+    main_ss << "            save_path = argv[++i];\n";
     main_ss << "        }\n";
     main_ss << "    }\n";
+    main_ss << "#ifdef GBRT_PV_SPOKE\n";
+    main_ss << "    if (!pv_instance || !save_path) {\n";
+    main_ss << "        fprintf(stderr, \"This is a Poke Vault spoke build. It is started by Poke Vault with --pv-instance <id> --rom <path> --save <path>.\\n\");\n";
+    main_ss << "        return GB_PV_EXIT_ARGS;\n";
+    main_ss << "    }\n";
+    main_ss << "    if (!log_file && !gb_pv_spoke_redirect_log(pv_instance)) {\n";
+    main_ss << "        fprintf(stderr, \"[PV] cannot open the instance log; logging to stderr\\n\");\n";
+    main_ss << "    }\n";
+    main_ss << "#else\n";
+    main_ss << "    if (pv_instance) {\n";
+    main_ss << "        fprintf(stderr, \"--pv-instance needs a Poke Vault spoke build (GBRT_PV_SPOKE)\\n\");\n";
+    main_ss << "        return 2;\n";
+    main_ss << "    }\n";
+    main_ss << "#endif\n";
     main_ss << "    if (!gb_redirect_logs(log_file)) {\n";
     main_ss << "        return 1;\n";
     main_ss << "    }\n";
@@ -3642,6 +3669,9 @@ GeneratedOutput generate_output(const ir::Program& program,
     main_ss << "            differential_log_fallbacks = true;\n";
     main_ss << "        } else if (strcmp(argv[i], \"--differential-fail-on-fallback\") == 0) {\n";
     main_ss << "            differential_fail_on_fallback = true;\n";
+    main_ss << "        } else if ((strcmp(argv[i], \"--pv-instance\") == 0 || strcmp(argv[i], \"--rom\") == 0 ||\n";
+    main_ss << "                    strcmp(argv[i], \"--save\") == 0) && i + 1 < argc) {\n";
+    main_ss << "            i++; /* parsed above */\n";
     main_ss << "        } else if (strcmp(argv[i], \"--benchmark\") == 0) {\n";
     main_ss << "            benchmark_mode = true;\n";
     main_ss << "        }\n";
@@ -3720,6 +3750,23 @@ GeneratedOutput generate_output(const ir::Program& program,
     main_ss << "    if (debug_audio_trace) gb_audio_set_debug_trace(true);\n";
     main_ss << "    audio_stats_set_log_to_console(audio_stats_console);\n";
     main_ss << "#ifdef GB_HAS_SDL2\n";
+    main_ss << "#ifdef GBRT_PV_SPOKE\n";
+    main_ss << "    /* Handshake with the host before anything else can fail, so errors reach it. */\n";
+    main_ss << "    if (!gb_pv_spoke_start(pv_instance, \"" << options.output_prefix << "\")) {\n";
+    main_ss << "        gb_context_destroy(ctx);\n";
+    main_ss << "        return GB_PV_EXIT_ERROR;\n";
+    main_ss << "    }\n";
+    main_ss << "    if (!rom_path) {\n";
+    main_ss << "        gb_pv_spoke_send_error(PV_ERR_ARGS, true, \"--rom <path> is required\");\n";
+    main_ss << "        gb_pv_spoke_stop();\n";
+    main_ss << "        gb_context_destroy(ctx);\n";
+    main_ss << "        return GB_PV_EXIT_ARGS;\n";
+    main_ss << "    }\n";
+    main_ss << "    benchmark_mode = false;\n";
+    main_ss << "#endif\n";
+    main_ss << "    if (save_path) {\n";
+    main_ss << "        gb_platform_set_save_path(save_path);\n";
+    main_ss << "    }\n";
     main_ss << "    // Initialize SDL2 platform with 5x scaling\n";
     main_ss << "    if (benchmark_mode) {\n";
     main_ss << "        gb_platform_set_benchmark_mode(true);\n";
@@ -3739,14 +3786,21 @@ GeneratedOutput generate_output(const ir::Program& program,
         std::transform(game_id_upper.begin(), game_id_upper.end(),
                        game_id_upper.begin(),
                        [](unsigned char c) { return (char)std::toupper(c); });
+        /* A failed chdir is not fatal: on Windows the launcher (Poke Vault)
+         * already starts the game with CWD = its install folder, and --rom
+         * makes the ROM location independent of the CWD. */
         main_ss << "    if (!gb_chdir_to_exe_dir()) {\n";
         main_ss << "        fprintf(stderr, \"[" << options.output_prefix
-                << "] chdir to exe dir failed\\n\");\n";
-        main_ss << "        return 1;\n";
+                << "] chdir to exe dir failed; using the current directory\\n\");\n";
         main_ss << "    }\n";
-        main_ss << "    if (!gb_load_assets(&GB_" << game_id_upper << "_GAME)) {\n";
+        main_ss << "    if (!(rom_path ? gb_load_assets_from_rom(&GB_" << game_id_upper << "_GAME, rom_path)\n";
+        main_ss << "                   : gb_load_assets(&GB_" << game_id_upper << "_GAME))) {\n";
         main_ss << "        fprintf(stderr, \"[" << options.output_prefix
                 << "] failed to load ROM/assets\\n\");\n";
+        main_ss << "#ifdef GBRT_PV_SPOKE\n";
+        main_ss << "        gb_pv_spoke_send_error(PV_ERR_ROM, true, \"failed to load the ROM '%s'\", rom_path);\n";
+        main_ss << "        gb_pv_spoke_stop();\n";
+        main_ss << "#endif\n";
         main_ss << "        return 1;\n";
         main_ss << "    }\n";
         /* Hand the game_id to the platform so it can apply per-game
@@ -3868,6 +3922,9 @@ GeneratedOutput generate_output(const ir::Program& program,
     main_ss << "        exit_code = GB_PLATFORM_RETURN_TO_LAUNCHER_EXIT_CODE;\n";
     main_ss << "    }\n";
     main_ss << "    gb_platform_shutdown();\n";
+    main_ss << "#ifdef GBRT_PV_SPOKE\n";
+    main_ss << "    exit_code = gb_pv_spoke_exit_code();\n";
+    main_ss << "#endif\n";
     main_ss << "#else\n";
     main_ss << "    // No SDL2 - just run for testing\n";
     main_ss << "    if (report_interpreter_hotspots) {\n";
@@ -3882,7 +3939,10 @@ GeneratedOutput generate_output(const ir::Program& program,
     main_ss << "        gbrt_flush_interpreter_summary();\n";
     main_ss << "    }\n";
     main_ss << "    gbrt_disable_interpreter_summary();\n";
-    main_ss << "    gb_context_destroy(ctx);\n";
+    main_ss << "    gb_context_destroy(ctx); /* writes battery RAM a final time */\n";
+    main_ss << "#ifdef GBRT_PV_SPOKE\n";
+    main_ss << "    gb_pv_spoke_stop();\n";
+    main_ss << "#endif\n";
     main_ss << "    return exit_code;\n";
     main_ss << "}\n";
     if (options.emit_main_entry_point) {

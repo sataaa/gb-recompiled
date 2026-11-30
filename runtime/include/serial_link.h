@@ -45,6 +45,15 @@ void gb_serial_link_on_serial_byte(struct GBContext* ctx, uint8_t outgoing);
  * the platform main loop. Safe to call when the link is inactive. */
 void gb_serial_link_tick(struct GBContext* ctx);
 
+/* Poke Vault pipe transport (GBRT_PV_SPOKE builds only; main thread).
+ * attach: the host plugged the cable (role is informational, BGB is symmetric).
+ * detach: the host unplugged it; a pending master transfer completes with 0xFF.
+ * receive: one BGB packet relayed by the host from the peer instance. */
+void gb_serial_link_pipe_attach(int role);
+void gb_serial_link_pipe_detach(struct GBContext* ctx);
+bool gb_serial_link_pipe_attached(void);
+void gb_serial_link_pipe_receive(const uint8_t packet[8]);
+
 #ifdef __cplusplus
 }
 #endif

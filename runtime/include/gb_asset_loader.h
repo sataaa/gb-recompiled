@@ -44,8 +44,12 @@ typedef struct {
 } GBGameAssets;
 
 /* chdir to the executable's directory. Idempotent across calls.
- * Linux-only today (uses /proc/self/exe); other platforms return false. */
+ * Linux (/proc/self/exe), macOS and Windows (GetModuleFileNameW). */
 bool gb_chdir_to_exe_dir(void);
+
+/* Populate game->rom_data straight from `rom_path` (SHA-1 verified) without
+ * reading or writing assets/. Used by the --rom flag; nothing is written. */
+bool gb_load_assets_from_rom(const GBGameAssets* game, const char* rom_path);
 
 /* Populate game->rom_data either from assets/<game_id>/ (if complete) or
  * by extracting from <rom_filename>. Returns false on any failure

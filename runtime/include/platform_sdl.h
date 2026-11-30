@@ -182,6 +182,22 @@ void gb_platform_set_smooth_lcd_transitions(bool enabled);
  */
 void gb_platform_set_title(const char* title);
 
+/**
+ * @brief Battery RAM goes exactly to `path` (RTC: same path, .rtc extension)
+ *        instead of next to the executable. NULL/empty restores the default.
+ *        Call before the cart's <game>_init loads the save.
+ */
+void gb_platform_set_save_path(const char* path);
+
+/**
+ * @brief Poke Vault host pad state (pvproto PV_PAD_* mask), ANDed with the
+ *        other input sources. Raises the joypad interrupt on new presses.
+ */
+void gb_platform_set_pv_pad(uint32_t pv_buttons);
+
+/** @brief Output volume (0-100) and mute, applied in the audio callback. */
+void gb_platform_set_audio_volume(unsigned percent, bool muted);
+
 #ifdef __cplusplus
 }
 #endif

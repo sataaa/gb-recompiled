@@ -1,5 +1,8 @@
 /*
- * BGB-compatible Game Boy link cable over TCP.
+ * BGB-compatible Game Boy link cable over TCP, or (GBRT_PV_SPOKE builds) over
+ * the Poke Vault host pipe: one PV_MSG_LINK_PACKET carries exactly one
+ * unedited BGB packet, the host relays them in order. The BGB protocol
+ * logic below (handshake, sync1/2/3, status) is shared by both transports.
  *
  * Protocol reference: https://bgb.bircd.org/bgblink.html
  * Each packet is exactly 8 bytes, little-endian:
@@ -15,7 +18,11 @@
 #include "serial_link.h"
 #include "gbrt.h"
 
+#ifdef GBRT_PV_SPOKE
+#include "pv_spoke.h"
+#else
 #include "gb_socket.h"
+#endif
 #include <atomic>
 #include <mutex>
 #include <stdarg.h>
@@ -50,13 +57,16 @@ typedef enum {
     LINK_OFF = 0,
     LINK_LISTEN,
     LINK_CONNECT,
+    LINK_PIPE, /* Poke Vault host relay (GBRT_PV_SPOKE) */
 } LinkMode;
 
 static struct LinkState {
     LinkMode mode = LINK_OFF;
+#ifndef GBRT_PV_SPOKE
     gb_net::Environment network;
     gb_net::Socket listen_fd = gb_net::invalid;
     std::atomic<gb_net::Socket> peer_fd{gb_net::invalid};
+#endif
     char peer_ip[64]{};
     // Publishing connected also publishes peer_ip to the main thread.
     std::atomic<bool> connected{false};
@@ -104,6 +114,7 @@ static bool inbox_pop(BGBPacket *out) {
     return ok;
 }
 
+#ifndef GBRT_PV_SPOKE
 static bool send_all(gb_net::Socket fd, const void *buf, size_t len) {
     const uint8_t *p = (const uint8_t *)buf;
     size_t sent = 0;
@@ -146,9 +157,16 @@ static bool recv_all(gb_net::Socket fd, void *buf, size_t len) {
     return true;
 }
 
+#endif
+
 static bool send_packet(BGBPacket pkt) {
+#ifndef GBRT_PV_SPOKE
     if (g.peer_fd == gb_net::invalid)
         return false;
+#else
+    if (g.mode != LINK_PIPE)
+        return false;
+#endif
     uint8_t buf[8];
     buf[0] = pkt.cmd;
     buf[1] = pkt.b2;
@@ -158,9 +176,14 @@ static bool send_packet(BGBPacket pkt) {
     buf[5] = (uint8_t)((pkt.timestamp >> 8) & 0xFF);
     buf[6] = (uint8_t)((pkt.timestamp >> 16) & 0xFF);
     buf[7] = (uint8_t)((pkt.timestamp >> 24) & 0xFF);
+#ifdef GBRT_PV_SPOKE
+    return gb_pv_spoke_send_link_packet(buf);
+#else
     return send_all(g.peer_fd, buf, 8);
+#endif
 }
 
+#ifndef GBRT_PV_SPOKE
 static bool recv_packet(gb_net::Socket fd, BGBPacket *out) {
     uint8_t buf[8];
     if (!recv_all(fd, buf, 8))
@@ -369,6 +392,8 @@ bool gb_serial_link_start_connect(const char *host, uint16_t port) {
     return true;
 }
 
+#endif /* !GBRT_PV_SPOKE */
+
 void gb_serial_link_shutdown(void) {
     if (g.mode == LINK_OFF)
         return;
@@ -377,10 +402,12 @@ void gb_serial_link_shutdown(void) {
         send_packet(BGBPacket{BGB_CMD_DISCONNECT, 0, 0, 0, 0});
     if (g.thread.joinable())
         g.thread.join();
+#ifndef GBRT_PV_SPOKE
     gb_net::close(g.peer_fd.exchange(gb_net::invalid));
     gb_net::close(g.listen_fd);
     g.listen_fd = gb_net::invalid;
     g.network.stop();
+#endif
     g.mode = LINK_OFF;
     g.connected = false;
     g.version_ok = false;
@@ -393,6 +420,12 @@ void gb_serial_link_shutdown(void) {
 
 const char *gb_serial_link_peer_ip(void) { return g.connected ? g.peer_ip : ""; }
 
+#ifdef GBRT_PV_SPOKE
+/* Spoke builds: no TCP link, no env vars. The host attaches links at runtime. */
+bool gb_serial_link_start_listen(uint16_t) { return false; }
+bool gb_serial_link_start_connect(const char *, uint16_t) { return false; }
+void gb_serial_link_init_from_env(void) {}
+#else
 void gb_serial_link_init_from_env(void) {
     const char *listen_env = getenv("GB_LINK_LISTEN");
     const char *connect_env = getenv("GB_LINK_CONNECT");
@@ -432,6 +465,7 @@ void gb_serial_link_init_from_env(void) {
         gb_serial_link_start_connect(host, (uint16_t)port);
     }
 }
+#endif /* GBRT_PV_SPOKE */
 
 bool gb_serial_link_is_active(void) { return g.mode != LINK_OFF; }
 
@@ -475,9 +509,20 @@ void gb_serial_link_on_serial_byte(struct GBContext *ctx, uint8_t outgoing) {
     }
 }
 
+#ifdef GBRT_PV_SPOKE
+static void pipe_abort_pending(struct GBContext *ctx);
+#endif
+
 void gb_serial_link_tick(struct GBContext *ctx) {
     if (g.mode == LINK_OFF)
         return;
+#ifdef GBRT_PV_SPOKE
+    if (g.mode == LINK_PIPE && !g.connected) {
+        /* Peer sent BGB disconnect: behave as an unplugged cable. */
+        pipe_abort_pending(ctx);
+        return;
+    }
+#endif
 
     /* Once the recv thread has the socket up, fire our version + status from
      * the main thread (only sender). */
@@ -529,3 +574,95 @@ void gb_serial_link_tick(struct GBContext *ctx) {
         }
     }
 }
+
+#ifdef GBRT_PV_SPOKE
+/* ---------------------------------------------------------------------------
+ * Pipe transport (Poke Vault host relay). All calls run on the platform main
+ * thread (gb_pv_spoke_pump), so no recv thread is involved.
+ * ------------------------------------------------------------------------- */
+
+static void pipe_abort_pending(struct GBContext *ctx) {
+    /* No cable any more: a master transfer still waiting for the peer's
+     * sync2 completes with 0xFF, as with a physically unplugged cable, so
+     * the game reaches its own link-error handling instead of hanging. */
+    if (g.master_pending && ctx && ctx->serial_transfer.deferred) {
+        gb_serial_complete_transfer(ctx, 0xFF);
+    }
+    g.master_pending = false;
+}
+
+void gb_serial_link_pipe_attach(int role) {
+    if (g.mode != LINK_OFF && g.mode != LINK_PIPE)
+        return;
+    g.mode = LINK_PIPE;
+    g.shutdown_requested = false;
+    g.connected = true;
+    g.version_ok = false;
+    g.peer_ready = false;
+    g.master_pending = false;
+    g.initial_handshake_done = false;
+    {
+        std::lock_guard<std::mutex> lock(g.inbox_mutex);
+        g.inbox_head = g.inbox_tail = 0;
+    }
+    snprintf(g.peer_ip, sizeof(g.peer_ip), "pokevault-host");
+    link_log("Link attached by host (role %c)", role == 0 ? 'A' : 'B');
+}
+
+void gb_serial_link_pipe_detach(struct GBContext *ctx) {
+    if (g.mode != LINK_PIPE)
+        return;
+    pipe_abort_pending(ctx);
+    g.mode = LINK_OFF;
+    g.connected = false;
+    g.version_ok = false;
+    g.peer_ready = false;
+    g.initial_handshake_done = false;
+    {
+        std::lock_guard<std::mutex> lock(g.inbox_mutex);
+        g.inbox_head = g.inbox_tail = 0;
+    }
+    g.peer_ip[0] = '\0';
+    link_log("Link detached by host");
+}
+
+bool gb_serial_link_pipe_attached(void) { return g.mode == LINK_PIPE; }
+
+void gb_serial_link_pipe_receive(const uint8_t packet[8]) {
+    if (g.mode != LINK_PIPE || !g.connected)
+        return;
+    BGBPacket pkt;
+    pkt.cmd = packet[0];
+    pkt.b2 = packet[1];
+    pkt.b3 = packet[2];
+    pkt.b4 = packet[3];
+    pkt.timestamp = (uint32_t)packet[4] | ((uint32_t)packet[5] << 8) | ((uint32_t)packet[6] << 16) |
+                    ((uint32_t)packet[7] << 24);
+
+    /* Same classification as the TCP recv thread. */
+    if (pkt.cmd == BGB_CMD_VERSION) {
+        if (pkt.b2 == BGB_PROTO_MAJOR && pkt.b3 == BGB_PROTO_MINOR) {
+            g.version_ok = true;
+            link_log("BGB protocol version %d.%d confirmed", (int)pkt.b2, (int)pkt.b3);
+        } else {
+            link_log("Unsupported peer version %d.%d (need %d.%d)", (int)pkt.b2, (int)pkt.b3,
+                     BGB_PROTO_MAJOR, BGB_PROTO_MINOR);
+            g.connected = false;
+        }
+        return;
+    }
+    if (pkt.cmd == BGB_CMD_DISCONNECT) {
+        link_log("Peer requested disconnect");
+        g.connected = false;
+        g.version_ok = false;
+        return;
+    }
+    if (pkt.cmd == BGB_CMD_STATUS) {
+        g.peer_ready = (pkt.b2 & 0x01) != 0;
+    } else if (pkt.cmd != BGB_CMD_SYNC1 && pkt.cmd != BGB_CMD_SYNC2 && pkt.cmd != BGB_CMD_SYNC3) {
+        return; /* JOYPAD and unknown commands are ignored, as over TCP */
+    }
+    std::lock_guard<std::mutex> lock(g.inbox_mutex);
+    inbox_push_locked(pkt);
+}
+#endif /* GBRT_PV_SPOKE */

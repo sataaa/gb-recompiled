@@ -21,6 +21,13 @@
 #include <mach-o/dyld.h>
 #endif
 
+#if defined(_WIN32)
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
+
 #define LOG(fmt, ...) fprintf(stderr, "[assets] " fmt "\n", ##__VA_ARGS__)
 
 static bool path_exists(const char* path) {
@@ -76,8 +83,24 @@ bool gb_chdir_to_exe_dir(void) {
         LOG("_NSGetExecutablePath failed (need %u bytes)", (unsigned)cap);
         return false;
     }
+#elif defined(_WIN32)
+    (void)buf;
+    wchar_t wbuf[32768];
+    DWORD n = GetModuleFileNameW(NULL, wbuf, (DWORD)(sizeof(wbuf) / sizeof(wbuf[0])));
+    if (n == 0 || n >= (DWORD)(sizeof(wbuf) / sizeof(wbuf[0]))) {
+        LOG("GetModuleFileNameW failed (%lu)", (unsigned long)GetLastError());
+        return false;
+    }
+    wchar_t* sep = wcsrchr(wbuf, L'\\');
+    if (!sep) return false;
+    *sep = L'\0';
+    if (!SetCurrentDirectoryW(wbuf)) {
+        LOG("SetCurrentDirectoryW failed (%lu)", (unsigned long)GetLastError());
+        return false;
+    }
+    return true;
 #else
-    /* Windows / unknown: bail out. The caller still gets a sane CWD —
+    /* Unknown platform: bail out. The caller still gets a sane CWD —
      * just won't auto-chdir to the binary's location. */
     (void)buf;
     LOG("gb_chdir_to_exe_dir: unsupported platform — leaving CWD as-is");
@@ -197,6 +220,31 @@ static bool extract_from_rom(const GBGameAssets* game) {
         }
     }
     LOG("%s: extraction complete", game->game_id);
+    return true;
+}
+
+bool gb_load_assets_from_rom(const GBGameAssets* game, const char* rom_path) {
+    if (!game || !game->rom_data || game->rom_size == 0 || !rom_path || !rom_path[0]) return false;
+    FILE* f = fopen(rom_path, "rb");
+    if (!f) {
+        LOG("Cannot open ROM '%s': %s", rom_path, strerror(errno));
+        return false;
+    }
+    size_t got = fread(game->rom_data, 1, game->rom_size, f);
+    int extra = fgetc(f);
+    fclose(f);
+    if (got != game->rom_size || extra != EOF) {
+        LOG("ROM '%s' has the wrong size, expected %u bytes", rom_path, game->rom_size);
+        return false;
+    }
+    if (!sha1_check(game->rom_data, game->rom_size, game->expected_sha1)) {
+        char want[41];
+        hex(want, game->expected_sha1);
+        LOG("ROM '%s' does not match the expected SHA-1 %s", rom_path, want);
+        memset(game->rom_data, 0, game->rom_size);
+        return false;
+    }
+    LOG("%s: ROM verified (sha1 OK) from '%s'; nothing extracted", game->game_id, rom_path);
     return true;
 }
 

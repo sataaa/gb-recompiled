@@ -24,6 +24,7 @@
 #include "gbcam.h"
 #endif
 #include "gb_printer.h"
+#include "pvproto.h"
 
 #ifdef GB_HAS_SDL2
 #include <SDL.h>
@@ -35,10 +36,16 @@
 #include <filesystem>
 #include <string>
 #include <vector>
+#ifndef GBRT_PV_SPOKE
 #include "imgui.h"
 #include "backends/imgui_impl_sdl2.h"
 #define IMGUI_IMPL_OPENGL_ES2
 #include "backends/imgui_impl_opengl3.h"
+#else
+/* Spoke builds compile the ImGui menus out; this is all the non-menu code needs. */
+#define IM_ARRAYSIZE(a) ((int)(sizeof(a) / sizeof(*(a))))
+#include "pv_spoke.h"
+#endif
 
 #include "shader_pipeline.h"
 
@@ -171,6 +178,7 @@ static bool g_sgb_colors_pref = true;
 static bool g_show_fps = false;
 /* ImGui theme: 0 = Dark (default), 1 = Light, 2 = Classic. */
 static int  g_imgui_theme = 0;
+#ifndef GBRT_PV_SPOKE
 static void apply_imgui_theme(int idx) {
     switch (idx) {
         case 1:  ImGui::StyleColorsLight();   break;
@@ -182,6 +190,7 @@ static void apply_imgui_theme(int idx) {
     ImGui::GetStyle().Colors[ImGuiCol_NavHighlight] =
         ImVec4(0.45f, 0.65f, 0.95f, 0.65f);
 }
+#endif
 
 /* SGB cart-supplied border (CHR_TRN+PCT_TRN). Rebuilt from sgb engine
  * data whenever the revision counter advances. Default enabled — most
@@ -414,7 +423,9 @@ static bool save_savestate_slot(GBContext* ctx, int slot);
 static bool load_savestate_slot(GBContext* ctx, int slot);
 static bool delete_savestate_slot(GBContext* ctx, int slot);
 static bool savestate_slot_exists(const GBContext* ctx, int slot, std::string* out_path);
+#ifndef GBRT_PV_SPOKE
 static float settings_ui_scale_for_size(const ImVec2& display_size);
+#endif
 static const char* controller_menu_hint_text(void);
 static bool input_action_is_runtime(GBInputAction action);
 static int effective_speed_percent(void);
@@ -428,6 +439,11 @@ static uint8_t g_manual_joypad_dpad = 0xFF;
 static uint8_t g_script_joypad_buttons = 0xFF;
 static uint8_t g_script_joypad_dpad = 0xFF;
 static uint8_t g_external_joypad_dpad = 0xFF;
+/* Poke Vault host pad (PV_MSG_PAD), active low like the others. */
+static uint8_t g_pv_joypad_dpad = 0xFF;
+static uint8_t g_pv_joypad_buttons = 0xFF;
+/* --save override: battery RAM goes exactly here, RTC next to it. */
+static std::string g_save_path_override;
 static GBPresentationHooks g_presentation = {};
 
 /* ============================================================================
@@ -438,7 +454,6 @@ static GBPresentationHooks g_presentation = {};
 #include <stdlib.h>
 #include <ctype.h>
 
-#define MAX_SCRIPT_ENTRIES 100
 typedef enum {
     SCRIPT_ANCHOR_FRAME = 0,
     SCRIPT_ANCHOR_CYCLE = 1,
@@ -452,8 +467,9 @@ typedef struct {
     uint8_t buttons; /* Active LOW mask to apply (0 = Pressed) */
 } ScriptEntry;
 
-static ScriptEntry g_input_script[MAX_SCRIPT_ENTRIES];
-static int g_script_count = 0;
+/* No entry cap: long frame-anchored scripts (e.g. a whole link trade) are
+ * replayed in one piece instead of being split into save-to-save segments. */
+static std::vector<ScriptEntry> g_input_script;
 static FILE* g_input_record_file = NULL;
 static bool g_input_record_exit_handler_registered = false;
 static bool g_input_record_wrote_entry = false;
@@ -508,6 +524,7 @@ static const char* overlay_menu_hint_text(void) {
 #endif
 }
 
+#ifndef GBRT_PV_SPOKE
 static float settings_ui_scale_for_size(const ImVec2& display_size) {
     float min_dimension = display_size.x < display_size.y ? display_size.x : display_size.y;
     if (min_dimension <= 0.0f) {
@@ -526,6 +543,8 @@ static float settings_ui_scale_for_size(const ImVec2& display_size) {
 
     return scale;
 }
+
+#endif
 
 static const char* controller_menu_hint_text(void) {
 #if defined(__ANDROID__)
@@ -1365,6 +1384,9 @@ static void binding_to_config_value(const GBInputBinding& binding, char* out, si
 }
 
 static void save_runtime_preferences(void) {
+#ifdef GBRT_PV_SPOKE
+    return; /* all settings come from the host; nothing is persisted. */
+#endif
     const std::string path = runtime_preferences_path();
     if (path.empty()) {
         return;
@@ -1602,14 +1624,50 @@ static void update_effective_joypad_state(void) {
         g_joypad_buttons = 0xFF;
         return;
     }
-    g_joypad_dpad = g_manual_joypad_dpad & g_script_joypad_dpad & g_external_joypad_dpad;
-    g_joypad_buttons = g_manual_joypad_buttons & g_script_joypad_buttons;
+    g_joypad_dpad = g_manual_joypad_dpad & g_script_joypad_dpad & g_external_joypad_dpad & g_pv_joypad_dpad;
+    g_joypad_buttons = g_manual_joypad_buttons & g_script_joypad_buttons & g_pv_joypad_buttons;
 }
 
 static void request_joypad_interrupt(GBContext* ctx) {
     if (!ctx) return;
     ctx->io[0x0F] |= 0x10;
     if (ctx->halted) ctx->halted = 0;
+}
+
+void gb_platform_set_pv_pad(uint32_t pv_buttons) {
+    uint8_t dpad = 0xFF;
+    uint8_t buttons = 0xFF;
+    if (pv_buttons & PV_PAD_RIGHT)  dpad &= (uint8_t)~0x01;
+    if (pv_buttons & PV_PAD_LEFT)   dpad &= (uint8_t)~0x02;
+    if (pv_buttons & PV_PAD_UP)     dpad &= (uint8_t)~0x04;
+    if (pv_buttons & PV_PAD_DOWN)   dpad &= (uint8_t)~0x08;
+    if (pv_buttons & PV_PAD_A)      buttons &= (uint8_t)~0x01;
+    if (pv_buttons & PV_PAD_B)      buttons &= (uint8_t)~0x02;
+    if (pv_buttons & PV_PAD_SELECT) buttons &= (uint8_t)~0x04;
+    if (pv_buttons & PV_PAD_START)  buttons &= (uint8_t)~0x08;
+    /* Same joypad-interrupt rule as scripted input: a new press on a
+     * selected line raises IF bit 4. */
+    const uint8_t new_dpad = (uint8_t)(g_pv_joypad_dpad & (uint8_t)~dpad & 0x0F);
+    const uint8_t new_buttons = (uint8_t)(g_pv_joypad_buttons & (uint8_t)~buttons & 0x0F);
+    g_pv_joypad_dpad = dpad;
+    g_pv_joypad_buttons = buttons;
+    GBContext* ctx = g_registered_ctx;
+    if (ctx) {
+        const uint8_t joyp = ctx->io[0x00];
+        if ((new_dpad && !(joyp & 0x10)) || (new_buttons && !(joyp & 0x20))) {
+            request_joypad_interrupt(ctx);
+        }
+    }
+    update_effective_joypad_state();
+}
+
+void gb_platform_set_audio_volume(unsigned percent, bool muted) {
+    g_audio_volume_percent = percent > 100 ? 100u : percent;
+    g_audio_muted = muted;
+}
+
+void gb_platform_set_save_path(const char* path) {
+    g_save_path_override = (path && path[0]) ? path : "";
 }
 
 static bool input_state_has_press(uint8_t dpad, uint8_t buttons) {
@@ -1760,7 +1818,7 @@ static void record_manual_input_state(uint64_t cycle_count) {
 
 void gb_platform_set_input_script(const char* script) {
     // Formats: frame:buttons:duration,... or ccycle:buttons:duration,...
-    g_script_count = 0;
+    g_input_script.clear();
     g_script_joypad_dpad = 0xFF;
     g_script_joypad_buttons = 0xFF;
     update_effective_joypad_state();
@@ -1770,13 +1828,13 @@ void gb_platform_set_input_script(const char* script) {
     char* copy = strdup(script);
     char* token = strtok(copy, ",");
 
-    while (token && g_script_count < MAX_SCRIPT_ENTRIES) {
+    while (token) {
         char btn_buf[16] = {0};
         ScriptEntry parsed = {};
 
         if (parse_script_token(token, &parsed, btn_buf, sizeof(btn_buf))) {
-            ScriptEntry* e = &g_input_script[g_script_count++];
-            *e = parsed;
+            g_input_script.push_back(parsed);
+            ScriptEntry* e = &g_input_script.back();
             parse_buttons(btn_buf, &e->dpad, &e->buttons);
             printf("[AUTO] Added input: %s %llu, Btns '%s', Dur %llu\n",
                    e->anchor == SCRIPT_ANCHOR_CYCLE ? "Cycle" : "Frame",
@@ -2081,6 +2139,9 @@ static void save_sgb_cart_border_cache_if_new(void) {
      * Saving only the first revision permanently caches that intermediate
      * state, so the user sees a partially-decoded border forever after.
      * Overwrite on every new revision instead — the latest one wins. */
+#ifdef GBRT_PV_SPOKE
+    return; /* the install folder is read-only at runtime. */
+#endif
     if (g_active_game_id.empty()) return;
     if (g_sgb_cart_border_pixels.size() !=
         (size_t)(GB_SGB_BORDER_W * GB_SGB_BORDER_H)) return;
@@ -2449,6 +2510,7 @@ static bool input_transition_creates_press(uint8_t previous_dpad,
     return false;
 }
 
+#ifndef GBRT_PV_SPOKE
 static void render_binding_editor(const char* section_label,
                                   GBBindingCaptureDevice device,
                                   GBInputBinding bindings[GB_INPUT_ACTION_COUNT][2],
@@ -2530,6 +2592,8 @@ static void render_binding_editor(const char* section_label,
     }
 }
 
+#endif /* !GBRT_PV_SPOKE */
+
 static void ensure_lcd_off_framebuffer(void) {
     if (g_lcd_off_framebuffer_initialized) {
         return;
@@ -2540,6 +2604,72 @@ static void ensure_lcd_off_framebuffer(void) {
     }
 
     g_lcd_off_framebuffer_initialized = true;
+}
+
+/* The runtime's default look (palette override + colour correction), on the
+ * CPU. Used for the GL upload (RGBA bytes) and for spoke frames (0xAARRGGBB
+ * words, i.e. BGRA bytes), so a spoke frame looks as the game did standalone. */
+static void apply_lcd_look(const uint32_t* framebuffer, uint32_t* out, bool rgba_out) {
+    const uint32_t* src = framebuffer;
+    /* Match the actual post-conversion DMG-green values produced by
+     * ppu.c's rgb555_to_rgba (which uses *255/31 with integer
+     * truncation), not the dmg_palette_rgba constants — those are
+     * only used directly on the very first reset frame, every other
+     * frame goes through the rgb555 round-trip and lands a few LSBs
+     * away. Comparing against the wrong constants made the palette
+     * dropdown a silent no-op. */
+    const uint32_t orig[4] = { 0xFFE6F6CDu, 0xFF73BD62u, 0xFF319C52u, 0xFF081010u };
+    const uint32_t* pal = (g_palette_idx == 0) ? NULL : g_palettes[g_palette_idx];
+
+    /* Color correction matrices applied per-pixel.
+     *
+     *   GBC mode: viewing original-CGB-cartridge output on a modern
+     *   sRGB display. Real CGB LCDs had crushed saturation; the cart
+     *   art was tuned for that. Modern displays show those values
+     *   too vibrantly, so we desaturate slightly.
+     *
+     *   GBA mode: the AGB LCD was darker and bluer than the CGB
+     *   LCD. Games shipped for GBC look oversaturated on a real
+     *   GBA. This matrix gives the on-GBA look back. From mGBA's
+     *   GBA color correction; gamma is approximated as a linear
+     *   scale to keep this in integer math.
+     *
+     * Both matrices are normalized so the [0..255] output range
+     * stays in bounds. Coefficients * 1024 to fit uint16 multiply. */
+    static const int16_t cc_gbc[9] = {
+        /*  R from R,G,B   G from R,G,B   B from R,G,B */
+          893, 123,   8,    102,  840,  82,    102,  133,  789,
+    };
+    static const int16_t cc_gba[9] = {
+          860, 169,  -5,     92,  676, 256,     92,  261,  671,
+    };
+    const int16_t* cc = (g_color_correction == 1) ? cc_gbc :
+                        (g_color_correction == 2) ? cc_gba : NULL;
+
+    for (int i = 0; i < GB_SCREEN_WIDTH * GB_SCREEN_HEIGHT; i++) {
+        uint32_t c = src[i];
+        if (pal) {
+            if      (c == orig[0]) c = pal[0];
+            else if (c == orig[1]) c = pal[1];
+            else if (c == orig[2]) c = pal[2];
+            else if (c == orig[3]) c = pal[3];
+        }
+        uint32_t a = c & 0xFF000000u;
+        uint32_t r = (c >> 16) & 0xFFu;
+        uint32_t g = (c >>  8) & 0xFFu;
+        uint32_t b =  c        & 0xFFu;
+        if (cc) {
+            int rn = ((int)r * cc[0] + (int)g * cc[1] + (int)b * cc[2]) >> 10;
+            int gn = ((int)r * cc[3] + (int)g * cc[4] + (int)b * cc[5]) >> 10;
+            int bn = ((int)r * cc[6] + (int)g * cc[7] + (int)b * cc[8]) >> 10;
+            if (rn < 0) rn = 0; else if (rn > 255) rn = 255;
+            if (gn < 0) gn = 0; else if (gn > 255) gn = 255;
+            if (bn < 0) bn = 0; else if (bn > 255) bn = 255;
+            r = (uint32_t)rn; g = (uint32_t)gn; b = (uint32_t)bn;
+        }
+        /* ARGB -> RGBA for GL (swap R<->B), or keep ARGB words = BGRA bytes. */
+        out[i] = rgba_out ? (a | (b << 16) | (g << 8) | r) : (a | (r << 16) | (g << 8) | b);
+    }
 }
 
 static void render_frame_internal(const uint32_t* framebuffer, bool count_guest_frame) {
@@ -2554,6 +2684,12 @@ static void render_frame_internal(const uint32_t* framebuffer, bool count_guest_
         update_guest_fps();
         memcpy(g_last_guest_framebuffer, framebuffer, sizeof(g_last_guest_framebuffer));
         g_last_guest_framebuffer_valid = true;
+#ifdef GBRT_PV_SPOKE
+        /* publish every completed guest frame to the host's shared memory. */
+        static uint32_t s_pv_frame[GB_FRAMEBUFFER_SIZE];
+        apply_lcd_look(framebuffer, s_pv_frame, false);
+        gb_pv_spoke_publish_frame(s_pv_frame, GB_SCREEN_WIDTH, GB_SCREEN_HEIGHT, (uint64_t)g_frame_count);
+#endif
     }
 
     if (count_guest_frame) {
@@ -2587,6 +2723,7 @@ static void render_frame_internal(const uint32_t* framebuffer, bool count_guest_
         return;
     }
 
+#ifndef GBRT_PV_SPOKE /* spoke builds have no window, GL presentation or ImGui menus */
     if ((!g_game_tex || g_renderer_reset_pending) && !recreate_streaming_texture()) {
         g_last_timing.upload_ms = 0.0;
         g_last_timing.compose_ms = 0.0;
@@ -2638,68 +2775,7 @@ static void render_frame_internal(const uint32_t* framebuffer, bool count_guest_
         g_presentation.begin_frame(g_registered_ctx, g_show_menu, framebuffer);
     auto upload_lcd = [&]() {
         static uint32_t s_upload_buf[GB_FRAMEBUFFER_SIZE];
-        {
-            const uint32_t* src = framebuffer;
-            /* Match the actual post-conversion DMG-green values produced by
-             * ppu.c's rgb555_to_rgba (which uses *255/31 with integer
-             * truncation), not the dmg_palette_rgba constants — those are
-             * only used directly on the very first reset frame, every other
-             * frame goes through the rgb555 round-trip and lands a few LSBs
-             * away. Comparing against the wrong constants made the palette
-             * dropdown a silent no-op. */
-            const uint32_t orig[4] = { 0xFFE6F6CDu, 0xFF73BD62u, 0xFF319C52u, 0xFF081010u };
-            const uint32_t* pal = (g_palette_idx == 0) ? NULL : g_palettes[g_palette_idx];
-
-            /* Color correction matrices applied per-pixel.
-             *
-             *   GBC mode: viewing original-CGB-cartridge output on a modern
-             *   sRGB display. Real CGB LCDs had crushed saturation; the cart
-             *   art was tuned for that. Modern displays show those values
-             *   too vibrantly, so we desaturate slightly.
-             *
-             *   GBA mode: the AGB LCD was darker and bluer than the CGB
-             *   LCD. Games shipped for GBC look oversaturated on a real
-             *   GBA. This matrix gives the on-GBA look back. From mGBA's
-             *   GBA color correction; gamma is approximated as a linear
-             *   scale to keep this in integer math.
-             *
-             * Both matrices are normalized so the [0..255] output range
-             * stays in bounds. Coefficients * 1024 to fit uint16 multiply. */
-            static const int16_t cc_gbc[9] = {
-                /*  R from R,G,B   G from R,G,B   B from R,G,B */
-                  893, 123,   8,    102,  840,  82,    102,  133,  789,
-            };
-            static const int16_t cc_gba[9] = {
-                  860, 169,  -5,     92,  676, 256,     92,  261,  671,
-            };
-            const int16_t* cc = (g_color_correction == 1) ? cc_gbc :
-                                (g_color_correction == 2) ? cc_gba : NULL;
-
-            for (int i = 0; i < GB_SCREEN_WIDTH * GB_SCREEN_HEIGHT; i++) {
-                uint32_t c = src[i];
-                if (pal) {
-                    if      (c == orig[0]) c = pal[0];
-                    else if (c == orig[1]) c = pal[1];
-                    else if (c == orig[2]) c = pal[2];
-                    else if (c == orig[3]) c = pal[3];
-                }
-                uint32_t a = c & 0xFF000000u;
-                uint32_t r = (c >> 16) & 0xFFu;
-                uint32_t g = (c >>  8) & 0xFFu;
-                uint32_t b =  c        & 0xFFu;
-                if (cc) {
-                    int rn = ((int)r * cc[0] + (int)g * cc[1] + (int)b * cc[2]) >> 10;
-                    int gn = ((int)r * cc[3] + (int)g * cc[4] + (int)b * cc[5]) >> 10;
-                    int bn = ((int)r * cc[6] + (int)g * cc[7] + (int)b * cc[8]) >> 10;
-                    if (rn < 0) rn = 0; else if (rn > 255) rn = 255;
-                    if (gn < 0) gn = 0; else if (gn > 255) gn = 255;
-                    if (bn < 0) bn = 0; else if (bn > 255) bn = 255;
-                    r = (uint32_t)rn; g = (uint32_t)gn; b = (uint32_t)bn;
-                }
-                /* ARGB → RGBA: swap R<->B, keep G and A. */
-                s_upload_buf[i] = a | (b << 16) | (g << 8) | r;
-            }
-        }
+        apply_lcd_look(framebuffer, s_upload_buf, true);
         glBindTexture(GL_TEXTURE_2D, g_game_tex);
         glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0,
                         GB_SCREEN_WIDTH, GB_SCREEN_HEIGHT,
@@ -4443,6 +4519,7 @@ static void render_frame_internal(const uint32_t* framebuffer, bool count_guest_
     g_last_timing.present_ms = sdl_now_ms() - present_start_ms;
     g_last_timing.total_render_ms = sdl_now_ms() - total_render_start_ms;
     g_timing_render_total += g_last_timing.total_render_ms;
+#endif /* !GBRT_PV_SPOKE */
 }
 
 /* ============================================================================
@@ -4451,7 +4528,9 @@ static void render_frame_internal(const uint32_t* framebuffer, bool count_guest_
 
 void gb_platform_shutdown(void) {
     gb_serial_link_shutdown();
+#ifndef GBRT_PV_SPOKE
     gb_lan_shutdown();
+#endif
     close_input_record_file();
     close_audio_output_device();
     g_audio_output_devices.clear();
@@ -4460,11 +4539,13 @@ void gb_platform_shutdown(void) {
     g_binding_capture_active = false;
     g_binding_capture_device = GB_CAPTURE_DEVICE_NONE;
 
+#ifndef GBRT_PV_SPOKE
     if (ImGui::GetCurrentContext() != NULL) {
         ImGui_ImplOpenGL3_Shutdown();
         ImGui_ImplSDL2_Shutdown();
         ImGui::DestroyContext();
     }
+#endif
 
     if (g_gl_context && g_presentation.shutdown) g_presentation.shutdown();
     g_external_joypad_dpad = 0xFF;
@@ -4822,6 +4903,30 @@ bool gb_platform_init(int scale) {
     g_present_count = 0;
     g_last_timing = {};
 
+#ifdef GBRT_PV_SPOKE
+    /* Spoke mode: no video subsystem (so no window
+     * and no OS keyboard), no game controllers, real audio, wall-clock pacing
+     * in gb_platform_vsync. Settings are defaults until the host sends them. */
+    (void)scale;
+    g_benchmark_mode = false;
+    g_fullscreen = false;
+    if (SDL_Init(SDL_INIT_TIMER | SDL_INIT_AUDIO) < 0) {
+        fprintf(stderr, "[SDL] SDL_Init failed in spoke mode: %s\n", SDL_GetError());
+        if (SDL_Init(SDL_INIT_TIMER) < 0) return false;
+    }
+    set_default_audio_preferences();
+    set_default_input_bindings();
+    g_pv_joypad_dpad = 0xFF;
+    g_pv_joypad_buttons = 0xFF;
+    update_effective_joypad_state();
+    refresh_audio_output_devices();
+    if (audio_subsystem_available() && !open_audio_output_device(NULL, false)) {
+        fprintf(stderr, "[SDL] No audio output in spoke mode: %s\n", SDL_GetError());
+    }
+    g_last_frame_time = SDL_GetTicks();
+    fprintf(stderr, "[SDL] Spoke mode: windowless, audio %s\n", g_audio_device ? "on" : "off");
+    return true;
+#else
     if (g_benchmark_mode) {
         if (!SDL_getenv("SDL_VIDEODRIVER")) {
             SDL_setenv("SDL_VIDEODRIVER", "dummy", 0);
@@ -4973,6 +5078,7 @@ bool gb_platform_init(int scale) {
     g_last_frame_time = SDL_GetTicks();
 
     return true;
+#endif /* GBRT_PV_SPOKE */
 }
 
 static bool handle_binding_capture_event(const SDL_Event* event) {
@@ -5226,6 +5332,12 @@ bool gb_platform_poll_events(GBContext* ctx) {
      * write each value into RAM. No-op when nothing is enabled. */
     gb_cheats_tick(ctx);
 
+#ifdef GBRT_PV_SPOKE
+    /* Host messages instead of OS events: pad, volume, link, flush, exit. */
+    if (!gb_pv_spoke_pump(ctx)) {
+        return false;
+    }
+#else
     SDL_Event event;
 
     if (!g_benchmark_mode) {
@@ -5250,6 +5362,7 @@ bool gb_platform_poll_events(GBContext* ctx) {
             }
         }
     }
+#endif /* GBRT_PV_SPOKE */
 
     /* Handle Automation Inputs */
     uint8_t previous_script_dpad = g_script_joypad_dpad;
@@ -5258,7 +5371,7 @@ bool gb_platform_poll_events(GBContext* ctx) {
     g_script_joypad_buttons = 0xFF;
 
     uint64_t current_cycles = ctx ? ctx->cycles : 0;
-    for (int i = 0; i < g_script_count; i++) {
+    for (size_t i = 0; i < g_input_script.size(); i++) {
         ScriptEntry* e = &g_input_script[i];
         bool active = false;
         if (e->anchor == SCRIPT_ANCHOR_CYCLE) {
@@ -5425,6 +5538,14 @@ void gb_platform_set_title(const char* title) {
 static void sdl_get_persistent_path(char* buffer, size_t size, const char* rom_name, const char* extension) {
     const std::string base_name = extract_path_leaf(rom_name);
     const std::string suffix = (extension && extension[0]) ? extension : ".sav";
+    if (!g_save_path_override.empty()) {
+        /* --save <path>: battery RAM is written exactly there; other
+         * persistent files (.rtc) take the same path with their extension. */
+        fs::path p = fs::u8path(g_save_path_override);
+        if (suffix != ".sav") p.replace_extension(suffix);
+        snprintf(buffer, size, "%s", p.u8string().c_str());
+        return;
+    }
     const std::string filename = base_name + suffix;
 
 #if defined(__ANDROID__)
@@ -5633,6 +5754,9 @@ static void resolve_printer_prefix_if_needed(GBContext* ctx) {
 static void platform_on_serial_byte(GBContext* ctx, uint8_t outgoing) {
     gb_serial_link_on_serial_byte(ctx, outgoing);
     if (ctx->serial_transfer.deferred) return;
+#ifdef GBRT_PV_SPOKE
+    return; /* no virtual printer: it would write PNGs into the install folder */
+#endif
     resolve_printer_prefix_if_needed(ctx);
     if (g_printer && gb_printer_on_serial_byte(g_printer, ctx, outgoing)) return;
 }
@@ -5838,7 +5962,9 @@ void gb_platform_register_context(GBContext* ctx) {
     /* Spin up the printer once. The actual output path/prefix is
      * resolved lazily on the first serial byte — register_context runs
      * before gb_context_load_rom, so ctx->rom is still NULL here. */
+#ifndef GBRT_PV_SPOKE
     if (!g_printer) g_printer = gb_printer_create();
+#endif
     g_printer_prefix_resolved = false;
 
     /* gb_context_load_rom auto-enabled the SGB engine based on the cart

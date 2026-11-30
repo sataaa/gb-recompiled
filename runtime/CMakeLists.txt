@@ -1,6 +1,13 @@
 # runtime/CMakeLists.txt
 # GameBoy Runtime Library
 
+# Poke Vault spoke build (sataaa/gb-recompiled, branch poke-vault). The game
+# runs windowless under a Poke Vault host: frames to shared memory, control /
+# link / heartbeat over a named pipe (runtime/src/pv_spoke.cpp, pvproto.h).
+# The TCP link, LAN discovery, internet relay, curl and the ImGui menus are
+# compiled out, so a spoke process opens no sockets.
+option(GBRT_PV_SPOKE "Build the Poke Vault spoke adapter (windowless, no sockets)" OFF)
+
 add_library(gbrt STATIC
     src/gbrt.c
     src/differential.c
@@ -10,7 +17,6 @@ add_library(gbrt STATIC
     src/audio_stats.c
     src/platform_sdl.cpp
     src/serial_link.cpp
-    src/network_discovery.cpp
     src/sgb.c
     src/ir.c
     src/pokemon/mock_ir.c
@@ -20,7 +26,6 @@ add_library(gbrt STATIC
     src/pokemon/mock_evolve_patch.c
     src/pokemon/mock_wild_5050.c
     src/cheats.c
-    src/relay_client.c
     src/shader_pipeline.cpp
     src/gb_printer.c
     src/gb_filesystem.cpp
@@ -32,13 +37,29 @@ add_library(gbrt STATIC
 # C++ host threads for the link and discovery workers
 find_package(Threads REQUIRED)
 target_link_libraries(gbrt PUBLIC Threads::Threads)
-if(WIN32)
-    target_link_libraries(gbrt PUBLIC ws2_32)
-endif()
 
-# libcurl for the rendezvous-server HTTP client
-find_package(CURL REQUIRED)
-target_link_libraries(gbrt PUBLIC CURL::libcurl)
+if(GBRT_PV_SPOKE)
+    target_sources(gbrt PRIVATE src/pv_spoke.cpp)
+    target_compile_definitions(gbrt PUBLIC GBRT_PV_SPOKE=1)
+    if(MSVC)
+        # UTF-8 active code page, so argv paths (--rom/--save) and fopen()
+        # handle non-ASCII user folders. Merged into the consuming exe.
+        target_sources(gbrt INTERFACE ${CMAKE_CURRENT_SOURCE_DIR}/src/pv_spoke_utf8.manifest)
+    endif()
+    message(STATUS "gbrt: Poke Vault spoke build (no sockets, no curl, no ImGui)")
+else()
+    target_sources(gbrt PRIVATE
+        src/network_discovery.cpp
+        src/relay_client.c
+    )
+    if(WIN32)
+        target_link_libraries(gbrt PUBLIC ws2_32)
+    endif()
+
+    # libcurl for the rendezvous-server HTTP client
+    find_package(CURL REQUIRED)
+    target_link_libraries(gbrt PUBLIC CURL::libcurl)
+endif()
 
 # Game Boy Camera (MBC 0xFC) — webcam capture. Off by default because the
 # only cart that needs it is GB-Recomp/gbcamera. Each consumer that needs
@@ -70,7 +91,7 @@ endif()
 
 # Dear ImGui sources (if using SDL2)
 find_package(SDL2 QUIET)
-if(SDL2_FOUND)
+if(SDL2_FOUND AND NOT GBRT_PV_SPOKE)
     target_sources(gbrt PRIVATE
         vendor/imgui/imgui.cpp
         vendor/imgui/imgui_draw.cpp
