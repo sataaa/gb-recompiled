@@ -163,6 +163,11 @@ if(SDL2_FOUND)
     # runs on desktop Mesa and embedded GLES (Mali on Orange Pi).
     if(APPLE)
         target_link_libraries(gbrt PUBLIC "-framework OpenGL")
+    elseif(WIN32 AND GBRT_PV_SPOKE)
+        # Spokes never open a window or a GL context (frames go to the host
+        # through shared memory), so link no-op GL stubs instead of ANGLE.
+        target_sources(gbrt PRIVATE src/pv_gl_stubs.c)
+        target_compile_definitions(gbrt PRIVATE KHRONOS_STATIC=1)
     elseif(WIN32)
         # Direct GLES2 calls must use the same implementation SDL loads.
         # ANGLE supplies both libGLESv2 and libEGL (e.g. through vcpkg).
