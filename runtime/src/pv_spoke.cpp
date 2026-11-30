@@ -83,7 +83,7 @@ struct SpokeState {
 
     bool frame_initialised = false;
     bool link_attached = false;
-    int exit_code = GB_PV_EXIT_OK;
+    int exit_code = PV_EXIT_OK;
 };
 
 SpokeState g;
@@ -96,7 +96,12 @@ std::string win_error(DWORD code) {
     return std::string(buf) + " (" + std::to_string((unsigned long)code) + ")";
 }
 
-/* Overlapped exact-length write. Caller holds write_mutex. */
+/* A host that stops reading must not freeze the heartbeat or main thread:
+ * each write gets this long, then the pipe counts as lost (PV_EXIT_HOST_LOST). */
+const DWORD kWriteTimeoutMs = 1000;
+
+/* Overlapped exact-length write, bounded by kWriteTimeoutMs and stop_event.
+ * Caller holds write_mutex. */
 bool pipe_write_all(const uint8_t* data, size_t len) {
     size_t done = 0;
     while (done < len) {
@@ -108,6 +113,14 @@ bool pipe_write_all(const uint8_t* data, size_t len) {
         if (!WriteFile(g.pipe, data + done, chunk, NULL, &ov)) {
             DWORD err = GetLastError();
             if (err != ERROR_IO_PENDING) {
+                g.pipe_closed = true;
+                return false;
+            }
+            HANDLE waits[2] = {g.write_event, g.stop_event};
+            if (WaitForMultipleObjects(2, waits, FALSE, kWriteTimeoutMs) != WAIT_OBJECT_0) {
+                CancelIoEx(g.pipe, &ov);
+                GetOverlappedResult(g.pipe, &ov, &written, TRUE); /* wait for the cancelled I/O */
+                if (!g.stopping) PV_LOG("pipe write timed out; host not reading");
                 g.pipe_closed = true;
                 return false;
             }
@@ -336,6 +349,12 @@ extern "C" bool gb_pv_spoke_start(const char* instance_id, const char* game_id) 
                (unsigned)host_hello.protocol_version);
         return false;
     }
+    host_hello.instance_id[sizeof(host_hello.instance_id) - 1] = '\0';
+    if (strcmp(host_hello.instance_id, instance_id) != 0) {
+        gb_pv_spoke_send_error(PV_ERR_BAD_MESSAGE, true, "host HELLO names instance '%s', expected '%s'",
+                               host_hello.instance_id, instance_id);
+        return false;
+    }
     PV_LOG("handshake OK (protocol %u, host pid %u)", (unsigned)PV_PROTOCOL_VERSION, (unsigned)host_hello.pid);
 
     g.mapping = OpenFileMappingA(FILE_MAP_READ | FILE_MAP_WRITE, FALSE, shm_name);
@@ -426,14 +445,14 @@ extern "C" bool gb_pv_spoke_pump(GBContext* ctx) {
             uint32_t status;
             flush_saves(ctx, &status);
             PV_LOG("EXIT requested (flush status %u)", (unsigned)status);
-            g.exit_code = GB_PV_EXIT_OK;
+            g.exit_code = PV_EXIT_OK;
             return false;
         }
         case PV_MSG_LINK_ATTACH:
             if (payload_is(m, sizeof(PvLinkAttach))) {
                 PvLinkAttach a;
                 memcpy(&a, m.payload.data(), sizeof(a));
-                gb_serial_link_pipe_attach(a.role);
+                gb_serial_link_pipe_attach(ctx, a.role);
                 g.link_attached = true;
             }
             break;
@@ -483,7 +502,7 @@ extern "C" bool gb_pv_spoke_pump(GBContext* ctx) {
                 text.assign((const char*)m.payload.data() + sizeof(PvError), m.payload.size() - sizeof(PvError));
             PV_LOG("host error: %s", text.c_str());
             if (m.flags & PV_FLAG_FATAL) {
-                g.exit_code = GB_PV_EXIT_ERROR;
+                g.exit_code = PV_EXIT_ERROR;
                 return false;
             }
             break;
@@ -494,7 +513,7 @@ extern "C" bool gb_pv_spoke_pump(GBContext* ctx) {
         }
     }
     if (g.pipe_closed) {
-        g.exit_code = GB_PV_EXIT_HOST_LOST;
+        g.exit_code = PV_EXIT_HOST_LOST;
         return false;
     }
     return true;
@@ -516,7 +535,8 @@ extern "C" void gb_pv_spoke_stop(void) {
     if (g.heartbeat.joinable()) g.heartbeat.join();
     if (g.reader.joinable()) g.reader.join();
     if (g.pipe != INVALID_HANDLE_VALUE) {
-        FlushFileBuffers(g.pipe);
+        /* No FlushFileBuffers: it blocks until the host reads. Completed writes
+         * stay readable by the host after we close. */
         CloseHandle(g.pipe);
         g.pipe = INVALID_HANDLE_VALUE;
     }
@@ -539,7 +559,7 @@ extern "C" bool gb_pv_spoke_active(void) { return false; }
 extern "C" void gb_pv_spoke_send_error(uint32_t, bool, const char*, ...) {}
 extern "C" void gb_pv_spoke_publish_frame(const uint32_t*, int, int, uint64_t) {}
 extern "C" bool gb_pv_spoke_pump(GBContext*) { return true; }
-extern "C" int gb_pv_spoke_exit_code(void) { return GB_PV_EXIT_ERROR; }
+extern "C" int gb_pv_spoke_exit_code(void) { return PV_EXIT_ERROR; }
 extern "C" bool gb_pv_spoke_send_link_packet(const uint8_t*) { return false; }
 extern "C" void gb_pv_spoke_stop(void) {}
 

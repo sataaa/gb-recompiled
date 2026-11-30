@@ -91,6 +91,11 @@ endif()
 
 # Dear ImGui sources (if using SDL2)
 find_package(SDL2 QUIET)
+if(GBRT_PV_SPOKE AND NOT SDL2_FOUND)
+    # Without SDL2 the platform layer (and with it the spoke pump) is stubbed
+    # out, so the game would never contact the host.
+    message(FATAL_ERROR "GBRT_PV_SPOKE=ON needs SDL2 (set SDL2_DIR or use the vcpkg toolchain)")
+endif()
 if(SDL2_FOUND AND NOT GBRT_PV_SPOKE)
     target_sources(gbrt PRIVATE
         vendor/imgui/imgui.cpp

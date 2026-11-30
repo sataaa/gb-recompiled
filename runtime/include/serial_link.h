@@ -49,7 +49,7 @@ void gb_serial_link_tick(struct GBContext* ctx);
  * attach: the host plugged the cable (role is informational, BGB is symmetric).
  * detach: the host unplugged it; a pending master transfer completes with 0xFF.
  * receive: one BGB packet relayed by the host from the peer instance. */
-void gb_serial_link_pipe_attach(int role);
+void gb_serial_link_pipe_attach(struct GBContext *ctx, int role);
 void gb_serial_link_pipe_detach(struct GBContext* ctx);
 bool gb_serial_link_pipe_attached(void);
 void gb_serial_link_pipe_receive(const uint8_t packet[8]);

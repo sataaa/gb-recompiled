@@ -591,9 +591,13 @@ static void pipe_abort_pending(struct GBContext *ctx) {
     g.master_pending = false;
 }
 
-void gb_serial_link_pipe_attach(int role) {
+void gb_serial_link_pipe_attach(struct GBContext *ctx, int role) {
     if (g.mode != LINK_OFF && g.mode != LINK_PIPE)
         return;
+    /* Re-attach: finish a deferred master transfer (as detach does) so the
+     * game is not left waiting on SC bit 7 for a transfer that never ends. */
+    if (g.mode == LINK_PIPE)
+        pipe_abort_pending(ctx);
     g.mode = LINK_PIPE;
     g.shutdown_requested = false;
     g.connected = true;

@@ -20,17 +20,15 @@
 #include <stddef.h>
 #include <stdint.h>
 
+#include "pvproto.h"
+
 #ifdef __cplusplus
 extern "C" {
 #endif
 
 struct GBContext;
 
-/* Exit codes of a spoke process. */
-#define GB_PV_EXIT_OK        0 /* PV_MSG_EXIT handled */
-#define GB_PV_EXIT_ERROR     1 /* fatal error (a PV_MSG_ERROR was sent when possible) */
-#define GB_PV_EXIT_ARGS      2 /* bad command line */
-#define GB_PV_EXIT_HOST_LOST 3 /* the pipe closed under us */
+/* Exit codes: PV_EXIT_* in pvproto.h (the contract). */
 
 /* Redirect stdout/stderr to %LOCALAPPDATA%\PokeVault\logs\<instance>.log
  * (directories created as needed). Call before anything else logs. */
@@ -39,7 +37,7 @@ bool gb_pv_spoke_redirect_log(const char* instance_id);
 /* Connect to the host's pipe, open the frame mapping + event, run the
  * PV_MSG_HELLO handshake and start the reader and heartbeat threads.
  * Returns false (after logging, and sending PV_MSG_ERROR when the pipe is
- * up) on any failure; the caller then exits with GB_PV_EXIT_ERROR. */
+ * up) on any failure; the caller then exits with PV_EXIT_ERROR. */
 bool gb_pv_spoke_start(const char* instance_id, const char* game_id);
 
 bool gb_pv_spoke_active(void);

@@ -3585,7 +3585,7 @@ GeneratedOutput generate_output(const ir::Program& program,
     main_ss << "#ifdef GBRT_PV_SPOKE\n";
     main_ss << "    if (!pv_instance || !save_path) {\n";
     main_ss << "        fprintf(stderr, \"This is a Poke Vault spoke build. It is started by Poke Vault with --pv-instance <id> --rom <path> --save <path>.\\n\");\n";
-    main_ss << "        return GB_PV_EXIT_ARGS;\n";
+    main_ss << "        return PV_EXIT_ARGS;\n";
     main_ss << "    }\n";
     main_ss << "    if (!log_file && !gb_pv_spoke_redirect_log(pv_instance)) {\n";
     main_ss << "        fprintf(stderr, \"[PV] cannot open the instance log; logging to stderr\\n\");\n";
@@ -3754,13 +3754,13 @@ GeneratedOutput generate_output(const ir::Program& program,
     main_ss << "    /* Handshake with the host before anything else can fail, so errors reach it. */\n";
     main_ss << "    if (!gb_pv_spoke_start(pv_instance, \"" << options.output_prefix << "\")) {\n";
     main_ss << "        gb_context_destroy(ctx);\n";
-    main_ss << "        return GB_PV_EXIT_ERROR;\n";
+    main_ss << "        return PV_EXIT_ERROR;\n";
     main_ss << "    }\n";
     main_ss << "    if (!rom_path) {\n";
     main_ss << "        gb_pv_spoke_send_error(PV_ERR_ARGS, true, \"--rom <path> is required\");\n";
     main_ss << "        gb_pv_spoke_stop();\n";
     main_ss << "        gb_context_destroy(ctx);\n";
-    main_ss << "        return GB_PV_EXIT_ARGS;\n";
+    main_ss << "        return PV_EXIT_ARGS;\n";
     main_ss << "    }\n";
     main_ss << "    benchmark_mode = false;\n";
     main_ss << "#endif\n";
@@ -3786,12 +3786,19 @@ GeneratedOutput generate_output(const ir::Program& program,
         std::transform(game_id_upper.begin(), game_id_upper.end(),
                        game_id_upper.begin(),
                        [](unsigned char c) { return (char)std::toupper(c); });
-        /* A failed chdir is not fatal: on Windows the launcher (Poke Vault)
-         * already starts the game with CWD = its install folder, and --rom
-         * makes the ROM location independent of the CWD. */
+        /* A failed chdir is not fatal on Windows or in spoke builds: the
+         * launcher (Poke Vault) already starts the game with CWD = its install
+         * folder, and --rom makes the ROM location independent of the CWD.
+         * Elsewhere it stays fatal, as upstream. */
         main_ss << "    if (!gb_chdir_to_exe_dir()) {\n";
+        main_ss << "#if defined(_WIN32) || defined(GBRT_PV_SPOKE)\n";
         main_ss << "        fprintf(stderr, \"[" << options.output_prefix
                 << "] chdir to exe dir failed; using the current directory\\n\");\n";
+        main_ss << "#else\n";
+        main_ss << "        fprintf(stderr, \"[" << options.output_prefix
+                << "] chdir to exe dir failed\\n\");\n";
+        main_ss << "        return 1;\n";
+        main_ss << "#endif\n";
         main_ss << "    }\n";
         main_ss << "    if (!(rom_path ? gb_load_assets_from_rom(&GB_" << game_id_upper << "_GAME, rom_path)\n";
         main_ss << "                   : gb_load_assets(&GB_" << game_id_upper << "_GAME))) {\n";

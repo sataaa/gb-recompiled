@@ -51,7 +51,10 @@ extern "C" {
 #elif defined(__STDC_VERSION__) && __STDC_VERSION__ >= 201112L
 #define PV_STATIC_ASSERT(cond, msg) _Static_assert(cond, msg)
 #else
-#define PV_STATIC_ASSERT(cond, msg)
+/* C99 fallback: a negative array size fails to compile. */
+#define PV_CONCAT_(a, b) a##b
+#define PV_CONCAT(a, b) PV_CONCAT_(a, b)
+#define PV_STATIC_ASSERT(cond, msg) typedef char PV_CONCAT(pv_static_assert_, __LINE__)[(cond) ? 1 : -1]
 #endif
 
 /* ------------------------------------------------------------------------- */
@@ -180,6 +183,12 @@ typedef enum PvErrorCode {
     PV_ERR_ARGS        = 8, /* bad command line */
     PV_ERR_INTERNAL    = 9
 } PvErrorCode;
+
+/* Game process exit codes (the host reads them after the process ends). */
+#define PV_EXIT_OK        0 /* EXIT handled: save flushed, clean shutdown */
+#define PV_EXIT_ERROR     1 /* fatal error; a PV_MSG_ERROR was sent first when the pipe was up */
+#define PV_EXIT_ARGS      2 /* bad or missing command line (--pv-instance, --save, --rom) */
+#define PV_EXIT_HOST_LOST 3 /* pipe closed without EXIT: the host went away */
 
 /* Followed by (length - sizeof(PvError)) bytes of UTF-8 text, not terminated. */
 typedef struct PvError {
