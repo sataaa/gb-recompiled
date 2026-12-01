@@ -5816,17 +5816,32 @@ static const char* hardware_mode_pref_to_string(GBHardwareModePref mode) {
  * the CGB look can flip the dropdown. */
 static GBHardwareModePref hardware_mode_default_for_cart(const GBContext* ctx) {
     if (!ctx) return GB_HARDWARE_MODE_DMG;
+#ifdef GBRT_PV_SPOKE
+    /* Poke Vault: colour mode follows the cart, with no user override.
+     * Game Boy Color when the cart supports it, else Super Game Boy,
+     * else plain DMG. */
+    if (ctx->config.cartridge_requires_cgb ||
+        ctx->config.cartridge_supports_cgb) return GB_HARDWARE_MODE_CGB;
+    if (ctx->config.cartridge_supports_sgb) return GB_HARDWARE_MODE_SGB;
+    return GB_HARDWARE_MODE_DMG;
+#else
     if (ctx->config.cartridge_requires_cgb) return GB_HARDWARE_MODE_CGB;
     if (ctx->config.cartridge_supports_sgb) return GB_HARDWARE_MODE_SGB;
     if (ctx->config.cartridge_supports_cgb) return GB_HARDWARE_MODE_CGB;
     return GB_HARDWARE_MODE_DMG;
+#endif
 }
 
 void gb_platform_set_game_id(GBContext* ctx, const char* game_id) {
     if (!game_id || !*game_id) return;
     g_active_game_id = game_id;
     g_active_hardware_mode_pref = hardware_mode_default_for_cart(ctx);
+#ifdef GBRT_PV_SPOKE
+    /* Spokes ignore per-game prefs; the colour look is forced below. */
+    auto it = g_per_game_prefs.end();
+#else
     auto it = g_per_game_prefs.find(g_active_game_id);
+#endif
     if (it != g_per_game_prefs.end()) {
         auto& prefs = it->second;
 
@@ -5922,6 +5937,26 @@ void gb_platform_set_game_id(GBContext* ctx, const char* game_id) {
     if (ctx) {
         ctx->hardware_mode_pref = g_active_hardware_mode_pref;
     }
+
+#ifdef GBRT_PV_SPOKE
+    /* Fixed spoke look, whatever a global runtime_prefs.ini said: the
+     * cart's own colours (SGB palettes on), no SGB border, no palette
+     * override and no colour correction. */
+    g_sgb_colors_pref = true;
+    g_sgb_cart_border_enabled = false;
+    g_palette_idx = 0;
+    g_color_correction = 0;
+    if (ctx) {
+        ctx->cgb_compat_palette_override = -1;
+        if (ctx->sgb) {
+            gb_sgb_set_display_palettes((GBSgbState*)ctx->sgb, true);
+            gb_sgb_set_display_border((GBSgbState*)ctx->sgb, false);
+        }
+    }
+    fprintf(stderr, "[PV] colour mode: %s\n",
+            g_active_hardware_mode_pref == GB_HARDWARE_MODE_CGB ? "cgb" :
+            g_active_hardware_mode_pref == GB_HARDWARE_MODE_SGB ? "sgb" : "dmg");
+#endif
 
     /* Look for a cached SGB cart border for this cart. Populates the
      * texture even when the SGB engine isn't running this session

@@ -2203,6 +2203,7 @@ GeneratedOutput generate_output(const ir::Program& program,
     GeneratedOutput output;
     const bool rom_is_cgb = rom_size > 0x143 && (rom_data[0x143] == 0x80 || rom_data[0x143] == 0xC0);
     const bool rom_is_cgb_only = rom_size > 0x143 && rom_data[0x143] == 0xC0;
+    const bool rom_supports_sgb = rom_size > 0x146 && rom_data[0x146] == 0x03;
     
     // Generate header
     std::ostringstream header_ss;
@@ -3296,6 +3297,7 @@ GeneratedOutput generate_output(const ir::Program& program,
     source_ss << "        .cgb_compatibility_mode = false,\n";
     source_ss << "        .cartridge_supports_cgb = " << (rom_is_cgb ? "true" : "false") << ",\n";
     source_ss << "        .cartridge_requires_cgb = " << (rom_is_cgb_only ? "true" : "false") << ",\n";
+    source_ss << "        .cartridge_supports_sgb = " << (rom_supports_sgb ? "true" : "false") << ",\n";
     source_ss << "        .enable_bootrom = false,\n";
     source_ss << "        .enable_audio = true,\n";
     source_ss << "        .enable_serial = true,\n";
