@@ -495,6 +495,11 @@ static void gb_rtc_advance_seconds(GBContext* ctx, uint64_t elapsed_seconds) {
     gb_rtc_refresh_latch(ctx);
 }
 
+static void gb_rtc_clear(GBContext* ctx) {
+    memset(&ctx->rtc, 0, sizeof(ctx->rtc));
+    ctx->rtc.active = true;  /* RTC oscillator active by default */
+}
+
 static bool gb_context_try_load_battery_ram(GBContext* ctx) {
     if (!ctx || !ctx->rom || ctx->rom_size <= 0x149 || !ctx->eram || !ctx->eram_size) {
         return false;
@@ -898,6 +903,7 @@ GBContext* gb_context_create(const GBConfig* config) {
     ctx->sgb = gb_sgb_create();
     ctx->ir = gb_ir_create();
     audio_stats_init();
+    gb_rtc_clear(ctx);
     gb_context_reset(ctx, true);
 
     if (gbrt_trace_filename) {
@@ -1014,21 +1020,11 @@ void gb_context_reset(GBContext* ctx, bool skip_bootrom) {
     ctx->total_lcd_transition_count = 0;
     ctx->total_lcd_off_span_count = 0;
     
-    /* Reset RTC state */
-    ctx->rtc.s = 0;
-    ctx->rtc.m = 0;
-    ctx->rtc.h = 0;
-    ctx->rtc.dl = 0;
-    ctx->rtc.dh = 0;
-    ctx->rtc.latched_s = 0;
-    ctx->rtc.latched_m = 0;
-    ctx->rtc.latched_h = 0;
-    ctx->rtc.latched_dl = 0;
-    ctx->rtc.latched_dh = 0;
-    ctx->rtc.latch_state = 0;
-    ctx->rtc.last_time = 0;
-    ctx->rtc.active = true;  /* RTC oscillator active by default */
-    
+    /* The cartridge RTC is battery-backed and survives a console reset: it is
+     * cleared only when a cartridge is loaded (gb_rtc_clear), before its saved
+     * state is read. Clearing it here undid the load, because the generated
+     * <game>_init resets after gb_context_load_rom. */
+
     /* Reset MBC state */
     ctx->rtc_mode = 0;
     ctx->rtc_reg = 0;
@@ -1227,6 +1223,9 @@ bool gb_context_load_rom(GBContext* ctx, const uint8_t* data, size_t size) {
         gb_sgb_set_enabled((GBSgbState*)ctx->sgb, sgb_active);
     }
     (void)sgb_active;  /* not used past this point — engine decides downstream */
+
+    /* A new cartridge starts with a stopped-at-zero clock until its saved one loads. */
+    gb_rtc_clear(ctx);
 
     /* Parse Header for RAM/Battery info */
     if (size > 0x149) {
