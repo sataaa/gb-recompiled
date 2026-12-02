@@ -91,6 +91,7 @@ static uint32_t g_audio_start_threshold = 0;
 static double g_timing_render_total = 0.0;
 static double g_timing_vsync_total = 0.0;
 static uint32_t g_timing_frame_count = 0;
+static int g_frame_count = 0;
 static GBPlatformTimingInfo g_last_timing = {};
 
 /* Menu State */
@@ -1649,6 +1650,18 @@ void gb_platform_set_pv_pad(uint32_t pv_buttons) {
      * selected line raises IF bit 4. */
     const uint8_t new_dpad = (uint8_t)(g_pv_joypad_dpad & (uint8_t)~dpad & 0x0F);
     const uint8_t new_buttons = (uint8_t)(g_pv_joypad_buttons & (uint8_t)~buttons & 0x0F);
+    /* POKEVAULT_PAD_LOG=1: log every pad change with the guest frame it
+     * lands on, in the units of --input scripts (for recording them). */
+    static int s_pad_log = -1;
+    if (s_pad_log < 0) {
+        const char* v = getenv("POKEVAULT_PAD_LOG");
+        s_pad_log = (v && *v && strcmp(v, "0") != 0) ? 1 : 0;
+    }
+    if (s_pad_log && (dpad != g_pv_joypad_dpad || buttons != g_pv_joypad_buttons)) {
+        fprintf(stderr, "[PV] pad %llu %02X\n", (unsigned long long)g_frame_count,
+                (unsigned)(pv_buttons & PV_PAD_GB_MASK));
+        fflush(stderr);
+    }
     g_pv_joypad_dpad = dpad;
     g_pv_joypad_buttons = buttons;
     GBContext* ctx = g_registered_ctx;
@@ -1933,7 +1946,6 @@ static void save_ppm(const char* filename, const uint32_t* fb, int width, int he
 }
 
 
-static int g_frame_count = 0;
 
 /* Guest-FPS sampler. We snapshot (g_frame_count, wall_clock_ms) once a
  * second and compute FPS as the delta against the previous snapshot.
