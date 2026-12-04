@@ -40,7 +40,7 @@ extern "C" {
 /* Version                                                                   */
 /* ------------------------------------------------------------------------- */
 
-#define PV_PROTOCOL_VERSION 1u
+#define PV_PROTOCOL_VERSION 2u
 
 /* ------------------------------------------------------------------------- */
 /* Static assert helper (C11 / C++11, no-op on older compilers)              */
@@ -139,6 +139,7 @@ typedef enum PvMsgType {
     /* input and audio */
     PV_MSG_PAD            = 0x0010, /* host -> game, PvPad (full state, not deltas) */
     PV_MSG_VOLUME         = 0x0011, /* host -> game, PvVolume                    */
+    PV_MSG_RUMBLE         = 0x0012, /* game -> host, PvRumble, sent on every change */
 
     /* saves */
     PV_MSG_SAVE_FLUSH     = 0x0020, /* host -> game, PvSaveFlush                 */
@@ -149,7 +150,7 @@ typedef enum PvMsgType {
     PV_MSG_LINK_DETACH    = 0x0031, /* host -> game, no payload                  */
     PV_MSG_LINK_PACKET    = 0x0032, /* both ways, PvLinkPacket                    */
 
-    /* debug */
+    /* debug: Game Boy games only, the others log these and ignore them */
     PV_MSG_DEBUG_RAM_READ      = 0x0040, /* host -> game, PvRamRead                   */
     PV_MSG_DEBUG_RAM_DATA      = 0x0041, /* game -> host, PvRamData + bytes           */
     PV_MSG_DEBUG_RAM_WRITE     = 0x0042, /* host -> game, PvRamWrite + bytes          */
@@ -221,13 +222,27 @@ PV_STATIC_ASSERT(sizeof(PvHeartbeat) == 16, "PvHeartbeat size");
 #define PV_PAD_C_RIGHT  (1u << 14) /* N64 */
 #define PV_PAD_GB_MASK  0x000000FFu
 
+#define PV_PAD_PORTS 4u /* controller ports of an N64; Game Boy games only use port 0 */
+#define PV_PAD_UNPLUGGED 0x01u /* PvPad.flags: no controller in this port, the rest is ignored */
+
+/* The state of one controller port. Until its first PV_MSG_PAD a port is empty,
+ * except port 0, which starts with an idle controller. */
 typedef struct PvPad {
     uint32_t buttons; /* PV_PAD_* */
-    int8_t axis_x;    /* -128..127, right positive */
+    int8_t axis_x;    /* -128..127, right positive; an N64 stick reaches about 80 */
     int8_t axis_y;    /* -128..127, up positive */
-    uint16_t reserved;
+    uint8_t port;     /* 0..PV_PAD_PORTS-1 */
+    uint8_t flags;    /* PV_PAD_UNPLUGGED */
 } PvPad;
 PV_STATIC_ASSERT(sizeof(PvPad) == 8, "PvPad size");
+
+/* The motor of the controller in one port. */
+typedef struct PvRumble {
+    uint8_t port; /* 0..PV_PAD_PORTS-1 */
+    uint8_t on;   /* 0 or 1 */
+    uint16_t reserved;
+} PvRumble;
+PV_STATIC_ASSERT(sizeof(PvRumble) == 4, "PvRumble size");
 
 typedef struct PvVolume {
     uint8_t percent; /* 0..100 */
@@ -322,6 +337,10 @@ PV_STATIC_ASSERT(sizeof(PvRamWriteAck) == 8, "PvRamWriteAck size");
  * per row. The reader takes seq = sequence, copies slot seq % 2 and accepts
  * the copy only if slot_sequence[slot] == seq both before and after the copy
  * (pv_frame_read below).
+ *
+ * `sequence` counts published pictures. Game Boy games publish one per frame,
+ * about 60 a second. Others publish only when the picture changed, so a still
+ * screen publishes nothing and the sequence does not measure time.
  */
 #define PV_FRAME_MAGIC      0x42465650u /* 'P','V','F','B' in memory */
 #define PV_FRAME_SLOT_COUNT 2u

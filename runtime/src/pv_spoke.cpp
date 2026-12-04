@@ -280,12 +280,6 @@ void apply_link_message(GBContext* ctx, const Message& m) {
     }
 }
 
-uint32_t pad_from_message(const Message& m) {
-    PvPad pad;
-    memcpy(&pad, m.payload.data(), sizeof(pad));
-    return pad.buttons;
-}
-
 } // namespace
 
 extern "C" bool gb_pv_spoke_redirect_log(const char* instance_id) {
@@ -454,7 +448,11 @@ extern "C" bool gb_pv_spoke_pump(GBContext* ctx) {
     for (const Message& m : batch) {
         switch (m.type) {
         case PV_MSG_PAD:
-            if (payload_is(m, sizeof(PvPad))) gb_platform_set_pv_pad(pad_from_message(m));
+            if (payload_is(m, sizeof(PvPad))) {
+                PvPad pad;
+                memcpy(&pad, m.payload.data(), sizeof(pad));
+                if (pad.port == 0) gb_platform_set_pv_pad(pad.buttons); /* a Game Boy has one */
+            }
             break;
         case PV_MSG_VOLUME:
             if (payload_is(m, sizeof(PvVolume))) {
