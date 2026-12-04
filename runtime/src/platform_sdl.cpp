@@ -560,6 +560,8 @@ static bool input_action_is_runtime(GBInputAction action) {
 }
 
 static int effective_speed_percent(void) {
+    /* Two linked games have to agree on how long a second is. */
+    if (gb_serial_link_is_ready()) return 100;
     int speed_percent = (g_speed_percent > 0) ? g_speed_percent : 100;
     if (g_max_speed_mode) {
         return GB_MAX_SHORTCUT_SPEED_PERCENT;
@@ -5332,8 +5334,10 @@ static bool handle_runtime_event(const SDL_Event* event, GBContext* ctx) {
 }
 
 bool gb_platform_poll_events(GBContext* ctx) {
+#ifndef GBRT_PV_SPOKE
     /* Drain inbound BGB packets and apply them to the live serial state. */
     gb_serial_link_tick(ctx);
+#endif
 
     /* Wild-encounter 50/50 watches the cart's current map ID and
      * re-rolls every diff slot when the player walks into a new
@@ -5349,6 +5353,7 @@ bool gb_platform_poll_events(GBContext* ctx) {
     if (!gb_pv_spoke_pump(ctx)) {
         return false;
     }
+    gb_serial_link_tick(ctx);
 #else
     SDL_Event event;
 
@@ -5443,6 +5448,76 @@ uint8_t gb_platform_get_joypad(void) {
     return g_joypad_buttons & g_joypad_dpad;
 }
 
+/* Wall-clock time the game should have reached, in performance counter ticks. */
+static uint64_t g_next_frame_time = 0;
+static uint64_t g_frame_remainder = 0;
+/* Guest cycle counter up to which that time has been advanced. */
+static uint32_t g_paced_until_cycles = 0;
+/* A link was up since the last gb_platform_vsync, so part of the frame that
+ * ends now was already paced by platform_on_link_service. */
+static bool g_paced_for_link = false;
+
+/* Advance the target by `cycles` of guest time and return it. */
+static uint64_t advance_pace_target(uint64_t cycles, uint64_t freq, uint64_t now) {
+    const uint64_t den = 4194304ull * (uint64_t)effective_speed_percent();
+    const uint64_t num = (freq * cycles * 100ull) + g_frame_remainder;
+    if (g_next_frame_time == 0) g_next_frame_time = now;
+    g_frame_remainder = num % den;
+    g_next_frame_time += num / den;
+    return g_next_frame_time;
+}
+
+/* If we fell behind by more than 3 frames, reset (don't try to catch up) */
+static void limit_pace_lag(uint64_t freq, uint64_t now) {
+    const uint64_t max_lag = (freq * 70224ull * 3ull * 100ull) / (4194304ull * (uint64_t)effective_speed_percent());
+    if (now > g_next_frame_time + max_lag) {
+        g_next_frame_time = now;
+        g_frame_remainder = 0;
+    }
+}
+
+#ifdef GBRT_PV_SPOKE
+/* Wait for `target`, or until less than `margin_us` is left, and serve the
+ * link meanwhile. Ends early when the other game stands still until this one
+ * has run on. Returns the current time. */
+static uint64_t link_wait_until(GBContext* ctx, uint64_t target, uint64_t freq, uint32_t margin_us) {
+    uint64_t now = SDL_GetPerformanceCounter();
+    while (now < target && gb_serial_link_is_active() && !gb_serial_link_peer_waiting()) {
+        const uint64_t wait_us = ((target - now) * 1000000ull) / freq;
+        if (wait_us < margin_us) break;
+        /* A wait can oversleep by a millisecond: poll through the last one. */
+        const bool go_on = gb_pv_spoke_link_poll(ctx, wait_us > 1500 ? (uint32_t)wait_us - 1000 : margin_us ? (uint32_t)wait_us : 0);
+        gb_serial_link_tick(ctx);
+        now = SDL_GetPerformanceCounter();
+        if (!go_on) break;
+    }
+    return now;
+}
+#endif
+
+/* While a link cable is plugged in, called about every millisecond of guest
+ * time, in the middle of a frame. Serves the cable and keeps the game close to
+ * real time, so that neither game has to wait long for the other. The sleep is
+ * coarse and wakes up for link traffic; gb_platform_vsync does the exact wait
+ * at the end of the frame. */
+static void platform_on_link_service(GBContext* ctx) {
+#ifdef GBRT_PV_SPOKE
+    bool go_on = gb_pv_spoke_link_poll(ctx, 0);
+    gb_serial_link_tick(ctx);
+    if (g_benchmark_mode || g_app_suspended || !gb_serial_link_is_active()) return;
+    const uint64_t freq = SDL_GetPerformanceFrequency();
+    uint64_t now = SDL_GetPerformanceCounter();
+    const uint64_t target = advance_pace_target(ctx->cycles - g_paced_until_cycles, freq, now);
+    g_paced_until_cycles = ctx->cycles;
+    g_paced_for_link = true;
+    if (audio_output_should_run() && g_audio_started && audio_ring_fill_samples() < g_audio_low_watermark) return;
+    if (go_on) now = link_wait_until(ctx, target, freq, 1000);
+    limit_pace_lag(freq, now);
+#else
+    gb_serial_link_tick(ctx);
+#endif
+}
+
 void gb_platform_vsync(uint32_t frame_cycles) {
     if (g_benchmark_mode || g_app_suspended) {
         g_last_timing.pacing_cycles = (frame_cycles > 0) ? frame_cycles : 70224u;
@@ -5457,33 +5532,24 @@ void gb_platform_vsync(uint32_t frame_cycles) {
      * accumulated wall-clock target and advance it before waiting so the
      * current frame's cycle count is what determines the current sleep.
      */
-    static uint64_t next_frame_time = 0;
-    static uint64_t frame_remainder = 0;
-    const uint64_t gb_frame_cycles = (frame_cycles > 0) ? (uint64_t)frame_cycles : 70224ull;
-    const uint64_t gb_cpu_hz = 4194304;
+    uint64_t gb_frame_cycles = (frame_cycles > 0) ? (uint64_t)frame_cycles : 70224ull;
+    const uint32_t guest_cycles = g_registered_ctx ? g_registered_ctx->cycles : 0;
+    if (g_paced_for_link) gb_frame_cycles = guest_cycles - g_paced_until_cycles;
+    g_paced_until_cycles = guest_cycles;
+    g_paced_for_link = false;
     uint64_t freq = SDL_GetPerformanceFrequency();
     uint64_t now = SDL_GetPerformanceCounter();
-    uint32_t speed_percent = (uint32_t)effective_speed_percent();
-    uint64_t frame_ticks_num = (freq * gb_frame_cycles * 100ull) + frame_remainder;
-    uint64_t frame_ticks_den = gb_cpu_hz * (uint64_t)speed_percent;
-    uint64_t frame_ticks = frame_ticks_num / frame_ticks_den;
     double pacing_start_ms = sdl_now_ms();
-
-    if (frame_ticks == 0) {
-        frame_ticks = 1;
-    }
-
-    if (next_frame_time == 0) {
-        next_frame_time = now;
-    }
-
-    frame_remainder = frame_ticks_num % frame_ticks_den;
-    next_frame_time += frame_ticks;
-    uint64_t target_frame_time = next_frame_time;
+    uint64_t target_frame_time = advance_pace_target(gb_frame_cycles, freq, now);
 
     uint32_t audio_fill = audio_ring_fill_samples();
     bool audio_starved = audio_output_should_run() && g_audio_started && audio_fill < g_audio_low_watermark;
 
+#ifdef GBRT_PV_SPOKE
+    if (gb_serial_link_is_active()) {
+        if (!audio_starved) now = link_wait_until(g_registered_ctx, target_frame_time, freq, 0);
+    } else
+#endif
     if (!audio_starved && now < target_frame_time) {
         for (;;) {
             uint64_t wait_ticks = target_frame_time - now;
@@ -5513,12 +5579,7 @@ void gb_platform_vsync(uint32_t frame_cycles) {
         now = SDL_GetPerformanceCounter();
     }
 
-    /* If we fell behind by more than 3 frames, reset (don't try to catch up) */
-    uint64_t max_frame_lag = frame_ticks * 3;
-    if (now > target_frame_time + max_frame_lag) {
-        next_frame_time = now;
-        frame_remainder = 0;
-    }
+    limit_pace_lag(freq, now);
 
     update_audio_stats_from_ring();
     audio_stats_tick(SDL_GetTicks64());
@@ -5765,7 +5826,7 @@ static void resolve_printer_prefix_if_needed(GBContext* ctx) {
 }
 static void platform_on_serial_byte(GBContext* ctx, uint8_t outgoing) {
     gb_serial_link_on_serial_byte(ctx, outgoing);
-    if (ctx->serial_transfer.deferred) return;
+    if (ctx->serial_transfer.deferred || !ctx->serial_transfer.active) return;
 #ifdef GBRT_PV_SPOKE
     return; /* no virtual printer: it would write PNGs into the install folder */
 #endif
@@ -6000,6 +6061,7 @@ void gb_platform_register_context(GBContext* ctx) {
     GBPlatformCallbacks callbacks{};
     callbacks.on_audio_sample = on_audio_sample;
     callbacks.on_serial_byte = platform_on_serial_byte;
+    callbacks.on_link_service = platform_on_link_service;
     callbacks.load_battery_ram = sdl_load_battery_ram;
     callbacks.save_battery_ram = sdl_save_battery_ram;
     callbacks.load_rtc_data = sdl_load_rtc_data;

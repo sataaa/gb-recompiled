@@ -19,12 +19,11 @@ static unsigned completions = 0;
 static uint8_t received = 0;
 extern "C" bool gb_serial_take_slave_byte(GBContext *, uint8_t *byte) {
     *byte = slave_armed ? 0x7e : 0xff;
-    const bool armed = slave_armed;
-    slave_armed = false;
-    return armed;
+    return slave_armed; // until the transfer completes
 }
 extern "C" void gb_serial_complete_transfer(GBContext *ctx, uint8_t byte) {
     ++completions;
+    slave_armed = false;
     received = byte;
     ctx->serial_transfer.deferred = 0;
 }
@@ -84,6 +83,18 @@ static void send_bytes(gb_net::Socket fd, const uint8_t *bytes, size_t count) {
 static void send_packet(gb_net::Socket fd, Packet packet) {
     send_bytes(fd, packet.data(), packet.size());
 }
+// Blocking receive for a peer thread, while the runtime's main thread is busy.
+static Packet receive_packet_blocking(gb_net::Socket fd) {
+    Packet packet{};
+    size_t filled = 0;
+    while (filled < packet.size()) {
+        require(gb_net::readable(fd, 2000) > 0, "peer saw no packet");
+        const int got = gb_net::receive(fd, packet.data() + filled, packet.size() - filled);
+        require(got > 0, "peer receive failed");
+        filled += static_cast<size_t>(got);
+    }
+    return packet;
+}
 static Packet receive_packet(gb_net::Socket fd) {
     Packet packet{};
     size_t filled = 0;
@@ -112,8 +123,7 @@ static void handshake(gb_net::Socket fd) {
     send_bytes(fd, version.data() + 3, 5);
     eventually([] { return gb_serial_link_is_ready(); }, "version handshake failed");
     require(std::strcmp(gb_serial_link_peer_ip(), "127.0.0.1") == 0, "peer address missing");
-    send_packet(fd, {108, 1, 0, 0, 0, 0, 0, 0});
-    expect(fd, {108, 1, 0, 0, 0x78, 0x56, 0x34, 0x12});
+    send_packet(fd, {108, 1, 0, 0, 0, 0, 0, 0}); // a status is not answered
 }
 static void shutdown_link() {
     const auto started = Clock::now();
@@ -134,22 +144,95 @@ static void link_tests() {
         require(connect(peer.fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) == 0,
                 "peer connect failed");
         handshake(peer.fd);
-        const unsigned before = completions;
+        unsigned before = completions;
+        // The call returns only when the transfer is complete.
+        Packet sent{};
+        std::thread answer([&] {
+            sent = receive_packet_blocking(peer.fd);
+            std::this_thread::sleep_for(20ms);
+            send_packet(peer.fd, {105, 0x42, 0x80, 0, 0, 0, 0, 0});
+        });
         gb_serial_link_on_serial_byte(&context, 0xa5);
-        require(context.serial_transfer.deferred, "master did not defer");
-        expect(peer.fd, {104, 0xa5, 0x81, 0, 0x78, 0x56, 0x34, 0x12});
-        send_packet(peer.fd, {105, 0x42, 0, 0, 0, 0, 0, 0});
-        eventually([&] { return completions == before + 1; }, "master completion missing");
+        answer.join();
+        require(sent == Packet{104, 0xa5, 0x81, 0, 0x78, 0x56, 0x34, 0x12}, "master packet mismatch");
+        require(completions == before + 1, "master completion missing");
         require(received == 0x42 && !context.serial_transfer.deferred, "master byte mismatch");
+        // A peer that answers too late costs one wait of 500 ms. Until something arrives from
+        // it, bytes end at once; its late answer is thrown away, not given to the next byte.
+        const auto waiting = Clock::now();
+        gb_serial_link_on_serial_byte(&context, 0xa6);
+        require(Clock::now() - waiting >= 450ms && Clock::now() - waiting < 1500ms, "wait limit");
+        require(received == 0xff && completions == before + 2, "expired transfer not completed");
+        expect(peer.fd, {104, 0xa6, 0x81, 0, 0x78, 0x56, 0x34, 0x12});
+        const auto absent = Clock::now();
+        gb_serial_link_on_serial_byte(&context, 0xa7);
+        require(Clock::now() - absent < 100ms && !context.serial_transfer.deferred, "waited for an absent peer");
+        require(gb_net::readable(peer.fd, 20) == 0, "byte sent to an absent peer");
+        send_packet(peer.fd, {105, 0x13, 0x80, 0, 0, 0, 0, 0});
+        eventually([] { return gb_serial_link_stats().stale_discarded == 1; }, "late answer not discarded");
+        std::thread second([&] {
+            sent = receive_packet_blocking(peer.fd);
+            send_packet(peer.fd, {105, 0x43, 0x80, 0, 0, 0, 0, 0});
+        });
+        gb_serial_link_on_serial_byte(&context, 0xa8);
+        second.join();
+        require(sent[1] == 0xa8 && received == 0x43, "a late answer was given to a later byte");
+        require(gb_serial_link_stats().timeouts == 1 && gb_serial_link_stats().dropped == 0, "link counters");
+        before = completions - 1;
         slave_armed = true;
         send_packet(peer.fd, {104, 0x39, 0x81, 0, 0, 0, 0, 0});
-        expect(peer.fd, {105, 0x7e, 0, 0, 0x78, 0x56, 0x34, 0x12});
+        expect(peer.fd, {105, 0x7e, 0x80, 0, 0x78, 0x56, 0x34, 0x12});
         require(completions == before + 2 && received == 0x39, "slave completion mismatch");
+        // Not armed: held for a moment of guest time, then answered with 0xFF.
         send_packet(peer.fd, {104, 0x99, 0x81, 0, 0, 0, 0, 0});
-        expect(peer.fd, {105, 0xff, 0, 0, 0x78, 0x56, 0x34, 0x12});
+        for (int i = 0; i < 25; ++i) {
+            gb_serial_link_tick(&context);
+            std::this_thread::sleep_for(2ms);
+        }
+        require(gb_serial_link_peer_waiting() && gb_net::readable(peer.fd, 0) == 0, "answered too early");
+        context.cycles += 4096;
+        expect(peer.fd, {105, 0xff, 0, 0, 0x78, 0x5e, 0x34, 0x12});
+        context.cycles -= 4096;
         require(completions == before + 2, "unarmed slave mutated guest");
+        // The next byte comes three frames later by the peer's clock: this game must have run
+        // that long too before it sees the byte.
+        const uint32_t base = context.cycles;
+        context.cycles = base + 4096 + 200000;
+        slave_armed = true;
+        send_packet(peer.fd, {104, 0x3a, 0x81, 0, 0x78, 0x9b, 0x01, 0}); // 3 x 70224 cycles, halved
+        for (int i = 0; i < 25; ++i) {
+            gb_serial_link_tick(&context);
+            std::this_thread::sleep_for(2ms);
+        }
+        require(completions == before + 2 && gb_serial_link_peer_waiting(), "byte handed over too early");
+        context.cycles = base + 4096 + 210672;
+        eventually([&] { return completions == before + 3; }, "held byte lost");
+        require(received == 0x3a && receive_packet(peer.fd)[1] == 0x7e, "held byte mismatch");
+        // The same after a silence longer than the longest wait (40 frames), and the limit itself:
+        // a game that is 100 frames behind holds the byte for 16 frames of its own time.
+        uint32_t peer_clock = 0x19b78;
+        uint32_t last = context.cycles;
+        for (const uint32_t frames_ran : {39u, 0u}) {
+            const uint32_t silence = frames_ran ? 40u : 100u;
+            const uint32_t held = frames_ran ? 1u : 16u;
+            peer_clock += silence * 35112u;
+            context.cycles = last + frames_ran * 70224u;
+            slave_armed = true;
+            const unsigned done = completions;
+            send_packet(peer.fd, {104, 0x3b, 0x81, 0, (uint8_t)peer_clock, (uint8_t)(peer_clock >> 8),
+                                  (uint8_t)(peer_clock >> 16), (uint8_t)(peer_clock >> 24)});
+            eventually([] { return gb_serial_link_peer_waiting(); }, "byte not seen");
+            context.cycles = last + (frames_ran + held) * 70224u - 100u;
+            gb_serial_link_tick(&context);
+            require(completions == done && gb_serial_link_peer_waiting(), "byte handed over too early after a silence");
+            context.cycles += 100u;
+            eventually([&] { return completions == done + 1; }, "byte held too long after a silence");
+            require(received == 0x3b && receive_packet(peer.fd)[1] == 0x7e, "held byte mismatch");
+            last = context.cycles;
+        }
+        context.cycles = base;
         send_packet(peer.fd, {106, 0, 0, 0, 0, 0, 0, 0});
-        expect(peer.fd, {106, 1, 0, 0, 0x78, 0x56, 0x34, 0x12});
+        expect(peer.fd, {106, 0, 0, 0, 0x78, 0x56, 0x34, 0x12});
         send_packet(peer.fd, {109, 0, 0, 0, 0, 0, 0, 0});
         eventually([] { return !gb_serial_link_is_ready(); }, "disconnect ignored");
         shutdown_link();

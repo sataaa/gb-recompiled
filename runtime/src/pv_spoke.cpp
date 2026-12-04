@@ -70,6 +70,7 @@ struct SpokeState {
 
     std::mutex write_mutex;
     std::mutex queue_mutex;
+    std::condition_variable queue_cv;
     std::deque<Message> queue;
 
     std::atomic<bool> pipe_closed{false};
@@ -191,11 +192,18 @@ void reader_main() {
         Message m;
         if (!read_msg(&m, INFINITE)) {
             if (!g.stopping) PV_LOG("pipe closed by host");
-            g.pipe_closed = true;
+            {
+                std::lock_guard<std::mutex> lock(g.queue_mutex);
+                g.pipe_closed = true;
+            }
+            g.queue_cv.notify_one();
             break;
         }
-        std::lock_guard<std::mutex> lock(g.queue_mutex);
-        g.queue.push_back(std::move(m));
+        {
+            std::lock_guard<std::mutex> lock(g.queue_mutex);
+            g.queue.push_back(std::move(m));
+        }
+        g.queue_cv.notify_one();
     }
 }
 
@@ -246,6 +254,30 @@ bool flush_saves(GBContext* ctx, uint32_t* status) {
         return false;
     }
     return true;
+}
+
+bool is_link_message(const Message& m) {
+    return m.type == PV_MSG_LINK_ATTACH || m.type == PV_MSG_LINK_DETACH || m.type == PV_MSG_LINK_PACKET;
+}
+
+void apply_link_message(GBContext* ctx, const Message& m) {
+    switch (m.type) {
+    case PV_MSG_LINK_ATTACH:
+        if (payload_is(m, sizeof(PvLinkAttach))) {
+            PvLinkAttach a;
+            memcpy(&a, m.payload.data(), sizeof(a));
+            gb_serial_link_pipe_attach(ctx, a.role);
+            g.link_attached = true;
+        }
+        break;
+    case PV_MSG_LINK_DETACH:
+        gb_serial_link_pipe_detach(ctx);
+        g.link_attached = false;
+        break;
+    case PV_MSG_LINK_PACKET:
+        if (payload_is(m, sizeof(PvLinkPacket))) gb_serial_link_pipe_receive(m.payload.data());
+        break;
+    }
 }
 
 uint32_t pad_from_message(const Message& m) {
@@ -449,19 +481,9 @@ extern "C" bool gb_pv_spoke_pump(GBContext* ctx) {
             return false;
         }
         case PV_MSG_LINK_ATTACH:
-            if (payload_is(m, sizeof(PvLinkAttach))) {
-                PvLinkAttach a;
-                memcpy(&a, m.payload.data(), sizeof(a));
-                gb_serial_link_pipe_attach(ctx, a.role);
-                g.link_attached = true;
-            }
-            break;
         case PV_MSG_LINK_DETACH:
-            gb_serial_link_pipe_detach(ctx);
-            g.link_attached = false;
-            break;
         case PV_MSG_LINK_PACKET:
-            if (payload_is(m, sizeof(PvLinkPacket))) gb_serial_link_pipe_receive(m.payload.data());
+            apply_link_message(ctx, m);
             break;
         case PV_MSG_DEBUG_RAM_READ:
             if (payload_is(m, sizeof(PvRamRead))) {
@@ -519,6 +541,32 @@ extern "C" bool gb_pv_spoke_pump(GBContext* ctx) {
     return true;
 }
 
+extern "C" bool gb_pv_spoke_link_poll(GBContext* ctx, uint32_t wait_us) {
+    if (!g.active) return false;
+    std::vector<Message> batch;
+    bool stop = false;
+    auto look = [&] {
+        for (auto it = g.queue.begin(); it != g.queue.end();) {
+            if (is_link_message(*it)) {
+                batch.push_back(std::move(*it));
+                it = g.queue.erase(it);
+                continue;
+            }
+            if (it->type == PV_MSG_EXIT || (it->type == PV_MSG_ERROR && (it->flags & PV_FLAG_FATAL))) stop = true;
+            ++it;
+        }
+        stop = stop || g.pipe_closed;
+        return stop || !batch.empty();
+    };
+    {
+        std::unique_lock<std::mutex> lock(g.queue_mutex);
+        if (wait_us == 0) look();
+        else g.queue_cv.wait_for(lock, std::chrono::microseconds(wait_us), look);
+    }
+    for (const Message& m : batch) apply_link_message(ctx, m);
+    return !stop;
+}
+
 extern "C" int gb_pv_spoke_exit_code(void) { return g.exit_code; }
 
 extern "C" bool gb_pv_spoke_send_link_packet(const uint8_t packet[8]) {
@@ -559,6 +607,7 @@ extern "C" bool gb_pv_spoke_active(void) { return false; }
 extern "C" void gb_pv_spoke_send_error(uint32_t, bool, const char*, ...) {}
 extern "C" void gb_pv_spoke_publish_frame(const uint32_t*, int, int, uint64_t) {}
 extern "C" bool gb_pv_spoke_pump(GBContext*) { return true; }
+extern "C" bool gb_pv_spoke_link_poll(GBContext*, uint32_t) { return false; }
 extern "C" int gb_pv_spoke_exit_code(void) { return PV_EXIT_ERROR; }
 extern "C" bool gb_pv_spoke_send_link_packet(const uint8_t*) { return false; }
 extern "C" void gb_pv_spoke_stop(void) {}

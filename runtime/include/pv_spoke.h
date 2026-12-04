@@ -55,6 +55,12 @@ void gb_pv_spoke_publish_frame(const uint32_t* bgra, int width, int height, uint
  * then says why. */
 bool gb_pv_spoke_pump(struct GBContext* ctx);
 
+/* Link cable: apply queued LINK_* messages only, in order, and leave the rest
+ * for gb_pv_spoke_pump. Blocks up to wait_us for one to arrive when none is
+ * queued. Safe at any point where guest code stands still. Returns false when
+ * the game has to stop (EXIT queued, pipe closed). */
+bool gb_pv_spoke_link_poll(struct GBContext* ctx, uint32_t wait_us);
+
 int gb_pv_spoke_exit_code(void);
 
 /* Link transport (used by serial_link.cpp). Returns false if the pipe is down. */

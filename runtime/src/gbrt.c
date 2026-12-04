@@ -3428,6 +3428,15 @@ static void gb_dma_tick(GBContext* ctx, uint32_t cycles) {
 }
 
 static void gb_serial_tick(GBContext* ctx, uint32_t cpu_cycles) {
+    if (ctx->link_service_interval) {
+        if (cpu_cycles >= ctx->link_service_countdown) {
+            ctx->link_service_countdown = ctx->link_service_interval;
+            if (ctx->callbacks.on_link_service) ctx->callbacks.on_link_service(ctx);
+        } else {
+            ctx->link_service_countdown -= cpu_cycles;
+        }
+    }
+
     if (!ctx->serial_transfer.active || ctx->serial_transfer.deferred) {
         return;
     }
@@ -3440,12 +3449,12 @@ static void gb_serial_tick(GBContext* ctx, uint32_t cpu_cycles) {
          * to claim ownership of completion — in which case we leave the
          * transfer in flight (SC bit 7 still set, no IRQ yet) and the link
          * layer will call gb_serial_complete_transfer() once the peer
-         * responds with sync2. */
+         * responds. It may also have completed the transfer already. */
         if (ctx->callbacks.on_serial_byte) {
             ctx->callbacks.on_serial_byte(ctx, outgoing);
         }
 
-        if (!ctx->serial_transfer.deferred) {
+        if (ctx->serial_transfer.active && !ctx->serial_transfer.deferred) {
             /* No peer claimed it — finish with 0xFF as if the cable is unplugged. */
             gb_serial_complete_transfer(ctx, 0xFF);
         }

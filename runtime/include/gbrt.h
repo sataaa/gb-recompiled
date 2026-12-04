@@ -147,6 +147,9 @@ typedef struct {
     void (*on_audio_sample)(GBContext* ctx, int16_t left, int16_t right);
     uint8_t (*get_joypad)(GBContext* ctx);
     void (*on_serial_byte)(GBContext* ctx, uint8_t byte);
+    /* Called every ctx->link_service_interval cycles while that is not 0. */
+#define GBRT_HAS_LINK_SERVICE 1
+    void (*on_link_service)(GBContext* ctx);
     
     /* Save Data / External RAM */
     bool (*load_battery_ram)(GBContext* ctx, const char* rom_name, void* data, size_t size);
@@ -294,6 +297,8 @@ typedef struct GBContext {
         uint8_t slave_armed; /**< External-clock transfer armed; awaiting peer master byte */
         uint8_t slave_outgoing; /**< Byte captured from SB at the moment slave mode was armed */
     } serial_transfer;
+    uint32_t link_service_interval;  /**< Cycles between on_link_service calls; 0 = no link cable */
+    uint32_t link_service_countdown; /**< Cycles until the next call */
     
     /* Memory pointers */
     uint8_t* rom;         /**< ROM data */
